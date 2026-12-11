@@ -1,0 +1,178 @@
+import { reactive, readonly } from 'vue'
+
+/**
+ * 谱面预览弹框的全局状态。
+ *
+ * 整站可能同时存在上千个 Beatmap 卡片，预览面板本身只挂载一次
+ *（BeatmapPreview 被注册成 rootComponent），卡片只负责把数据写进这里。
+ */
+const state = reactive({
+  open: false,
+  key: '',
+  sid: '',
+  bid: '',
+  preview: '',
+  title: '',
+  artist: '',
+  creator: '',
+  difficulty: '',
+  mode: 'o',
+  star: 0,
+  rate: 1,
+  targetUrl: '',
+  audioUrl: '',
+  anchor: null,
+  playing: false,
+})
+
+// DOM 元素不放进 reactive，避免 Vue 去代理整个节点
+let anchorElement = null
+
+export const previewState = readonly(state)
+
+const toRect = (element) => {
+  if (!element || typeof element.getBoundingClientRect !== 'function') return null
+
+  // 用 offset 链取布局位置，而不是 getBoundingClientRect：
+  // 按钮 hover/active 的 transform（以及卡片按压的 scale）会让点击瞬间的
+  // 边界框偏移。锚点必须基于按钮默认状态下的中心和尺寸。
+  let left = 0
+  let top = 0
+  let node = element
+  while (node) {
+    left += node.offsetLeft || 0
+    top += node.offsetTop || 0
+    node = node.offsetParent
+  }
+
+  const fallbackRect = element.getBoundingClientRect()
+  const width = element.offsetWidth || fallbackRect.width
+  const height = element.offsetHeight || fallbackRect.height
+
+  left -= window.scrollX
+  top -= window.scrollY
+
+  return {
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+  }
+}
+
+const buildKey = (payload) => {
+  if (payload?.key) return payload.key
+  if (payload?.bid != null && payload.bid !== '') return `b${payload.bid}`
+  return `s${payload?.sid ?? ''}`
+}
+
+const buildAudioUrl = (sid) => {
+  const value = sid?.toString() ?? ''
+  return value && value !== '0' ? `https://b.ppy.sh/preview/${value}.mp3` : ''
+}
+
+export function setPreviewPlaying(playing) {
+  state.playing = !!playing
+}
+
+export function openBeatmapPreview(payload, element) {
+  const sid = payload?.sid?.toString() ?? ''
+  const bid = payload?.bid?.toString() ?? ''
+
+  state.key = buildKey(payload)
+  state.sid = sid
+  state.bid = bid
+  state.preview = payload?.preview ?? ''
+  state.title = payload?.title ?? ''
+  state.artist = payload?.artist ?? ''
+  state.creator = payload?.creator ?? ''
+  state.difficulty = payload?.difficulty ?? ''
+  state.mode = payload?.mode ?? 'o'
+  state.star = payload?.star ?? 0
+  state.rate = Number(payload?.rate) > 0 ? Number(payload.rate) : 1
+  state.targetUrl = payload?.targetUrl ?? (bid ? `https://osu.ppy.sh/b/${bid}` : `https://osu.ppy.sh/s/${sid}`)
+  state.audioUrl = buildAudioUrl(sid)
+  state.anchor = toRect(element)
+  state.playing = false
+  state.open = true
+
+  anchorElement = element ?? null
+}
+
+export function closeBeatmapPreview() {
+  state.open = false
+  state.playing = false
+  anchorElement = null
+}
+
+/**
+ * 在弹窗内部切换谱面（同一 beatmapset 的难度 / 模式切换）。
+ * 保留打开状态、触发按钮位置、音量与播放倍率。
+ */
+export function updateBeatmapPreview(payload) {
+  if (!state.open) return
+
+  const sid = payload?.sid?.toString() ?? state.sid
+  const bid = payload?.bid?.toString() ?? state.bid
+
+  // key 保持为打开弹窗时的那张卡片，锚点高亮和再次点击关闭的行为都不变
+  state.sid = sid
+  state.bid = bid
+  state.preview = payload?.preview ?? state.preview
+  state.title = payload?.title ?? state.title
+  state.artist = payload?.artist ?? state.artist
+  state.creator = payload?.creator ?? state.creator
+  state.difficulty = payload?.difficulty ?? state.difficulty
+  state.mode = payload?.mode ?? state.mode
+  state.star = payload?.star ?? state.star
+  state.rate = Number(payload?.rate) > 0 ? Number(payload.rate) : state.rate
+  state.targetUrl = payload?.targetUrl ?? (bid ? `https://osu.ppy.sh/b/${bid}` : `https://osu.ppy.sh/s/${sid}`)
+  state.audioUrl = buildAudioUrl(sid)
+  state.playing = false
+}
+
+/**
+ * 点击同一个按钮时收起，点击别的按钮时切换。
+ * @returns {boolean} 打开后为 true
+ */
+export function toggleBeatmapPreview(payload, element) {
+  const key = buildKey(payload)
+  if (state.open && state.key === key) {
+    closeBeatmapPreview()
+    return false
+  }
+  openBeatmapPreview(payload, element)
+  return true
+}
+
+/** 页面滚动 / 窗口缩放后重新读取按钮位置 */
+export function refreshPreviewAnchor() {
+  if (!state.open) return
+  if (!anchorElement || !anchorElement.isConnected) {
+    closeBeatmapPreview()
+    return
+  }
+  state.anchor = toRect(anchorElement)
+}
+
+/** 当前触发按钮的实时位置（用于滚动时让弹窗跟随按钮） */
+export function getPreviewAnchorRect() {
+  if (!anchorElement || !anchorElement.isConnected) return null
+  return toRect(anchorElement)
+}
+
+/** 判断某个节点是不是当前触发按钮（避免点击按钮时被「点击外部关闭」误伤） */
+export function isPreviewAnchorTarget(node) {
+  return !!anchorElement && !!node && anchorElement.contains(node)
+}
+
+export const useBeatmapPreview = () => ({
+  state: previewState,
+  openBeatmapPreview,
+  closeBeatmapPreview,
+  toggleBeatmapPreview,
+  refreshPreviewAnchor,
+  setPreviewPlaying,
+})

@@ -131,17 +131,26 @@ class AliasQuery {
         if (!keyword) return null;
 
         const yek = formatted(removeSongSuffix(keyword));
-        // const results = [];
+        if (!yek) return null;
+
+        // 精确匹配优先。否则像 "karensetsugetsuka" 这类 key 会被 Map 中更靠前、
+        // 相似度刚好超过阈值的 key（如 "mawaresetsugetsuka"）抢先命中。
+        const exact = this.map.get(yek);
+        if (exact != null) return String(exact);
+
+        // 没有精确匹配时，取相似度最高的一个，而不是第一个超过阈值的。
+        let bestValue = null;
+        let bestScore = 0.75;
 
         for (const [key, value] of this.map.entries()) {
-            if (stringSimilarity(yek, key) > 0.75) {
-                return String(value)
-                // results.push({ key, value });
+            const score = stringSimilarity(yek, key);
+            if (score > bestScore) {
+                bestScore = score;
+                bestValue = value;
             }
         }
 
-        // return results?.[0];
-        return null;
+        return bestValue == null ? null : String(bestValue);
     }
 
     /** 4. 获取全部数据列表 */

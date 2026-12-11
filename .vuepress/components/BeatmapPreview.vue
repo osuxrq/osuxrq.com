@@ -16,6 +16,10 @@ import {
   updateBeatmapPreview,
 } from '../constants/beatmapPreview.js'
 import { loadBeatmapPreviewData, loadBeatmapSetDifficulties } from '../constants/osuDirect.js'
+import { downloadFullBeatmapAudio } from '../constants/osuAudio.js'
+import cursorInlineUrl from '../assets/cursor/cursor-2x.png?inline'
+import cursorMiddleInlineUrl from '../assets/cursor/cursormiddle-2x.png?inline'
+import cursorTrailInlineUrl from '../assets/cursor/cursortrail.png?inline'
 import {
   DEFAULT_SKIN_BASE,
   getHitsoundAudioContext,
@@ -50,6 +54,15 @@ const isPlaying = ref(false)
 const hasEnded = ref(false)
 const backgroundImage = ref(null)
 
+const audioSrc = ref('')
+// 完整谱面模式（不是全屏）：换用完整 mp3，并从 0:00 播完整张谱面
+const fullMode = ref(false)
+const fullLoading = ref(false)
+const fullProgress = ref(0)
+const fullPhase = ref('')
+const fullMirror = ref('')
+const fullError = ref('')
+
 const panelStyle = ref({})
 const isBelow = ref(false)
 const volumePercent = ref(50)
@@ -58,6 +71,47 @@ const sevenPlusOne = ref(false)
 const difficultyList = ref([])
 const difficultyIndex = ref(-1)
 const previewVolume = computed(() => clamp(0, 1, volumePercent.value / 100))
+
+const fullButtonTitle = computed(() => (
+    fullMode.value ? '恢复预览谱面' : '播放完整谱面'
+))
+
+const footStatusText = computed(() => {
+  if (audioError.value) return '音频不可用'
+  if (isPlaying.value) return fullMode.value ? '完整播放中' : '试听中'
+  return '已暂停'
+})
+
+const playOverlayText = computed(() => (
+    fullMode.value ? '继续完整谱面' : '继续预览谱面'
+))
+
+const progressLabel = computed(() => (fullMode.value ? '播放进度' : '试听进度'))
+
+// 完整谱面时，在时间轴上标出 10 秒试听片段开始的位置
+const previewMarkerPercent = computed(() => {
+  if (!fullMode.value || !(previewStart.value > 0) || !(audioDuration.value > 0)) return null
+
+  const percent = (previewStart.value / (audioDuration.value * 1000)) * 100
+  if (!Number.isFinite(percent) || percent <= 0 || percent >= 100) return null
+  return clamp(0, 100, percent)
+})
+
+const fullPhaseText = computed(() => {
+  if (fullPhase.value === 'extract') {
+    return fullMirror.value ? `正在解压完整音频（${fullMirror.value}）…` : '正在解压完整音频…'
+  }
+  const percent = Math.round(fullProgress.value * 100)
+  return `正在下载完整音频… ${percent}%`
+})
+
+const FULL_AUDIO_CACHE_LIMIT = 3
+const fullAudioCache = new Map()
+let fullRequestId = 0
+let fullAbortController = null
+// 同一 beatmapset 内切换难度时，完整谱面模式需要保持
+let carryFullMode = false
+let carryFullPlaying = false
 
 let difficultySid = null
 
@@ -72,8 +126,6 @@ let panelSyncFrame = 0
 
 // 画布坐标：背景铺满 canvas，谱面只画在 inset 后的游玩区域内。
 // 对应 osu! 的 640x480 画面里 512x384 游玩区并不贴边的处理。
-let screenScaleX = 1
-let screenScaleY = 1
 const playfield = {
   x: 0,
   y: 0,
@@ -88,6 +140,14 @@ const skinImages = {
   hitcircleOverlay: null,
   approachCircle: null,
   repeatArrow: null,
+  cursor: null,
+  cursorMiddle: null,
+  cursorTrail: null,
+  spinnerMiddle: null,
+  spinnerMiddle2: null,
+  spinnerSpin: null,
+  spinnerClear: null,
+  spinnerApproachCircle: null,
 }
 let skinImagesLoading = false
 
@@ -104,6 +164,7 @@ const MANIA_PREEMPT_MS = 410
 // 若 skin.ini 里确实提供了 [Mania] ColourN，则优先使用它；
 // 这份 OWC skin.ini 没有 [Mania] 段，因此走下面的白/粉/黄规则。
 let maniaSkinColours = []
+let skinCursorExpand = true
 let skinConfigLoaded = false
 
 const parseManiaColours = (text) => {
@@ -125,6 +186,12 @@ const parseManiaColours = (text) => {
   return colours.filter(Boolean)
 }
 
+// osu! 的 CursorExpand 默认开启，只有显式写 0 才关闭
+const parseCursorExpand = (text) => {
+  const match = text.match(/^\s*CursorExpand\s*:\s*(.+)$/im)
+  return match ? !/^0$/.test(match[1].trim()) : true
+}
+
 const loadSkinConfig = async () => {
   if (skinConfigLoaded) return
   skinConfigLoaded = true
@@ -134,6 +201,7 @@ const loadSkinConfig = async () => {
       return response.text()
     })
     maniaSkinColours = parseManiaColours(text)
+    skinCursorExpand = parseCursorExpand(text)
   } catch {
     maniaSkinColours = []
   }
@@ -375,9 +443,6 @@ const resizeCanvas = () => {
   ctx = canvas.getContext('2d')
   if (!ctx) return
 
-  screenScaleX = width / 512
-  screenScaleY = height / 384
-
   // 游玩区域不贴边：保留 20 CSS px 的边距，保持 512:384 比例。
   // osu! 的 512x384 游玩区在画面里本来就不是贴边的。
   const margin = 20 * dpr
@@ -431,6 +496,11 @@ const loadSkinImages = () => {
   load('hitcircleOverlay', 'hitcircleoverlay@2x.png')
   load('approachCircle', 'approachcircle@2x.png')
   load('repeatArrow', 'reversearrow@2x.png')
+  load('spinnerMiddle', 'spinner-middle@2x.png')
+  load('spinnerMiddle2', 'spinner-middle2@2x.png')
+  load('spinnerSpin', 'spinner-spin@2x.png')
+  load('spinnerClear', 'spinner-clear@2x.png')
+  load('spinnerApproachCircle', 'spinner-approachcircle@2x.png')
 }
 
 const drawCenteredImage = (image, x, y, size, alpha = 1, rotation = 0) => {
@@ -441,6 +511,33 @@ const drawCenteredImage = (image, x, y, size, alpha = 1, rotation = 0) => {
   ctx.translate(x, y)
   if (rotation) ctx.rotate(rotation)
   ctx.drawImage(image, -size / 2, -size / 2, size, size)
+  ctx.restore()
+  return true
+}
+
+// 光标贴图直接由 Vite 内联成 data URL，避免站点资源不可用时退化成后备圆环。
+const loadInlineSkinImages = () => {
+  const load = (name, url) => {
+    if (!url) return
+    const image = new Image()
+    image.decoding = 'async'
+    image.onload = () => {
+      skinImages[name] = image
+    }
+    image.src = url
+  }
+
+  load('cursor', cursorInlineUrl)
+  load('cursorMiddle', cursorMiddleInlineUrl)
+  load('cursorTrail', cursorTrailInlineUrl)
+}
+
+const drawCenteredImageRect = (image, x, y, width, height, alpha = 1) => {
+  if (!image || !image.complete || !image.naturalWidth) return false
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.drawImage(image, x - width / 2, y - height / 2, width, height)
   ctx.restore()
   return true
 }
@@ -473,11 +570,34 @@ const ensureAudioContext = () => {
   return audioContext
 }
 
-/** 当前应显示/判定的谱面时间（已减去歌曲输出延迟） */
+// 完整谱面的画面时间偏移。参考 osu-preview：完整音频的画面直接跟随
+// audio.currentTime，不做试听片段那套输出延迟补偿。
+// 单独留一个常量，和试听模式的偏移互不影响，方便以后单独校准。
+const FULL_MAP_TIMING_OFFSET_MS = 0
+
+/** 谱面时间 -> 完整音频时间（秒） */
+const mapTimeToFullAudioTime = (mapTime) => (
+    (mapTime + FULL_MAP_TIMING_OFFSET_MS) / 1000
+)
+
+/** 谱面时间 -> 10 秒试听片段内的时间（秒） */
+const mapTimeToPreviewAudioTime = (mapTime) => (
+    (mapTime - previewStart.value + songLatencyMs) / 1000
+)
+
+/** 当前应显示/判定的谱面时间；试听和完整谱面使用两套独立偏移 */
 const getCurrentMapTime = () => {
   const audio = audioRef.value
-  if (!audio) return previewStart.value
-  return previewStart.value + (audio.currentTime || 0) * 1000 - songLatencyMs
+  if (!audio) return fullMode.value ? 0 : previewStart.value
+
+  const elapsed = (audio.currentTime || 0) * 1000
+  if (fullMode.value) {
+    return elapsed - FULL_MAP_TIMING_OFFSET_MS
+  }
+
+  // 试听片段（b.ppy.sh，Ogg Vorbis）沿用原来的输出延迟补偿；
+  // 这段补偿只影响 10 秒试听，不会影响完整谱面。
+  return previewStart.value + elapsed - songLatencyMs
 }
 
 const ensureHitsounds = () => {
@@ -503,7 +623,8 @@ const ensureHitsounds = () => {
 // 试听片段最后 1 秒本身会渐弱，打击音效也按剩余时间线性渐弱，
 // 并乘在用户设定的音效音量上。
 const getPreviewFadeFactor = (time) => {
-  if (!(audioDuration.value > 0)) return 1
+  // 完整谱面播放的是整首歌，不需要模拟试听片段的结尾渐弱
+  if (fullMode.value || !(audioDuration.value > 0)) return 1
   const endMapTime = previewStart.value + audioDuration.value * 1000
   return clamp(0, 1, (endMapTime - time) / 1000)
 }
@@ -602,7 +723,7 @@ const triggerHitsounds = (map, mapTime) => {
   // 试听片段从 previewStart 开始，早于片段的物件不属于本次播放。
   // 不能只靠 mapTime 过滤：带 latency 补偿时 mapTime 会小于 previewStart，
   // 这些“片段之前”的物件会在歌曲真正开始前就触发音效。
-  const previewFloor = previewStart.value
+  const previewFloor = fullMode.value ? 0 : previewStart.value
 
   for (const object of map.objects) {
     if (object.time > toTime) break
@@ -653,7 +774,7 @@ const toggleHitsoundVolume = () => {
 
 const togglePlayback = async () => {
   const audio = audioRef.value
-  if (!audio || !mapData.value) return
+  if (!audio || !mapData.value || fullLoading.value || fullError.value) return
 
   if (audio.paused) {
     hasEnded.value = false
@@ -677,7 +798,7 @@ const togglePlayback = async () => {
 
 const seekAudio = (event) => {
   const audio = audioRef.value
-  if (!audio || !(audioDuration.value > 0)) return
+  if (!audio || !(audioDuration.value > 0) || fullLoading.value) return
 
   const rect = event.currentTarget.getBoundingClientRect()
   const ratio = clamp(0, 1, (event.clientX - rect.left) / rect.width)
@@ -746,7 +867,8 @@ const onAudioTimeUpdate = () => {
 /* 打开 / 关闭                                                         */
 /* ------------------------------------------------------------------ */
 
-const resetPreview = () => {
+const resetPreview = ({keepFullMode = false} = {}) => {
+  if (!keepFullMode) resetFullModeState()
   stopAllHitsounds()
   catchPlateX = 256
   catchMoveTarget = null
@@ -758,14 +880,16 @@ const resetPreview = () => {
   errorMessage.value = ''
   previewStart.value = 0
   isFallbackStart.value = false
-  audioTime.value = 0
-  audioDuration.value = 0
-  audioError.value = false
-  isPlaying.value = false
-  hasEnded.value = false
+  if (!keepFullMode) {
+    audioTime.value = 0
+    audioDuration.value = 0
+    audioError.value = false
+    isPlaying.value = false
+    hasEnded.value = false
+    setPreviewPlaying(false)
+  }
   backgroundImage.value = null
   lastHitsoundTime = null
-  setPreviewPlaying(false)
 }
 
 const endPreview = () => {
@@ -812,6 +936,10 @@ const switchDifficulty = (delta) => {
   const target = difficultyList.value[targetIndex]
   if (!target) return
 
+  // 同一 beatmapset 的音频文件相同；完整谱面模式下切难度要保持模式与进度
+  carryFullMode = fullMode.value
+  carryFullPlaying = isPlaying.value
+
   // 先更新索引，按钮的可用状态立即跟着变
   difficultyIndex.value = targetIndex
   updateBeatmapPreview({
@@ -825,9 +953,331 @@ const switchDifficulty = (delta) => {
   })
 }
 
+const getBeatmapSetId = () => {
+  const sid = previewState.sid?.toString() ?? ''
+  if (sid && sid !== '0') return sid
+  return mapData.value?.map?.metadata?.BeatmapSetID?.toString() ?? ''
+}
+
+const rememberFullAudio = (sid, entry) => {
+  fullAudioCache.delete(sid)
+  fullAudioCache.set(sid, entry)
+
+  while (fullAudioCache.size > FULL_AUDIO_CACHE_LIMIT) {
+    const [oldSid, oldEntry] = fullAudioCache.entries().next().value
+    fullAudioCache.delete(oldSid)
+    // 正在播放的 blob 不能提前 revoke
+    if (oldEntry?.url !== audioRef.value?.src) {
+      URL.revokeObjectURL(oldEntry.url)
+    }
+  }
+}
+
+/** 只重置状态，不负责切换 audio.src；换谱 / 关面板时使用 */
+const resetFullModeState = () => {
+  fullRequestId++
+  fullAbortController?.abort()
+  fullAbortController = null
+  fullMode.value = false
+  fullLoading.value = false
+  fullProgress.value = 0
+  fullPhase.value = ''
+  fullMirror.value = ''
+  fullError.value = ''
+}
+
+const isAudioAtEnd = (audio, ended = false) => {
+  if (ended) return true
+  if (!audio || !Number.isFinite(audio.duration) || !(audio.duration > 0)) return false
+  return audio.currentTime >= audio.duration - 0.05
+}
+
+const waitForAudioMetadata = (audio, timeout = 5000) => new Promise((resolve) => {
+  if (!audio || audio.readyState >= 1) {
+    resolve()
+    return
+  }
+
+  let timer = 0
+  const done = () => {
+    if (timer) clearTimeout(timer)
+    audio.removeEventListener('loadedmetadata', done)
+    audio.removeEventListener('error', done)
+    resolve()
+  }
+
+  audio.addEventListener('loadedmetadata', done, {once: true})
+  audio.addEventListener('error', done, {once: true})
+  timer = setTimeout(done, timeout)
+
+  // 监听器挂上之前 metadata 可能刚好就绪
+  if (audio.readyState >= 1) done()
+})
+
+/** 把 audio 定位到目标秒数；目标到达或超过结尾时从头开始 */
+const seekAudioTo = async (audio, time) => {
+  if (!audio) return 0
+
+  await waitForAudioMetadata(audio)
+  const duration = Number.isFinite(audio.duration) ? audio.duration : 0
+  let target = Number.isFinite(time) && time > 0 ? time : 0
+  if (!(duration > 0) || target >= duration) target = 0
+
+  try {
+    audio.currentTime = target
+  } catch {
+    // 音源尚未就绪
+  }
+  return Number.isFinite(audio.currentTime) ? audio.currentTime : target
+}
+
+const restorePreviewAudio = async (startTime = 0, shouldPlay = false) => {
+  const audio = audioRef.value
+  stopAllHitsounds()
+  lastHitsoundTime = null
+  if (audio) {
+    try {
+      audio.pause()
+    } catch {
+      // 忽略
+    }
+  }
+
+  audioSrc.value = previewState.audioUrl
+  audioTime.value = Math.max(0, startTime || 0)
+  audioDuration.value = 0
+  audioError.value = false
+  hasEnded.value = false
+  isPlaying.value = false
+
+  await nextTick()
+  if (!audio) return
+
+  try {
+    audio.load()
+    audio.playbackRate = previewState.rate || 1
+    audio.volume = previewVolume.value
+  } catch {
+    // 音源尚未就绪
+  }
+
+  audioTime.value = await seekAudioTo(audio, startTime)
+  if (shouldPlay) {
+    try {
+      await audio.play()
+    } catch {
+      // 自动播放被阻止时保留暂停遮罩
+    }
+  } else {
+    try {
+      audio.pause()
+    } catch {
+      // 忽略
+    }
+  }
+}
+
+const playFullAudio = async (url, startTime = 0, shouldPlay = true) => {
+  const audio = audioRef.value
+  stopAllHitsounds()
+  lastHitsoundTime = null
+  audioSrc.value = url
+  audioTime.value = Math.max(0, startTime || 0)
+  audioDuration.value = 0
+  audioError.value = false
+  hasEnded.value = false
+  isPlaying.value = false
+
+  await nextTick()
+  if (!audio) return
+
+  try {
+    audio.pause()
+    audio.load()
+    audio.playbackRate = previewState.rate || 1
+    audio.volume = previewVolume.value
+  } catch {
+    // 音源尚未就绪
+  }
+
+  audioTime.value = await seekAudioTo(audio, startTime)
+  if (shouldPlay) {
+    try {
+      await audio.play()
+    } catch {
+      // 自动播放被浏览器阻止时保留暂停遮罩，用户点播放即可
+    }
+  } else {
+    try {
+      audio.pause()
+    } catch {
+      // 忽略
+    }
+  }
+}
+
+const enterFullMode = async () => {
+  if (!mapData.value) return
+
+  // 预览 -> 完整：按谱面绝对时间映射到完整音频；已经播放到结尾则从 0 开始
+  const enteringFromPreview = !fullMode.value
+  const previewEnded = hasEnded.value || isAudioAtEnd(audioRef.value)
+  const mapTime = getCurrentMapTime()
+  const startTime = enteringFromPreview && !previewEnded
+      ? mapTimeToFullAudioTime(mapTime)
+      : 0
+
+  fullMode.value = true
+  fullError.value = ''
+  fullMirror.value = ''
+
+  const audio = audioRef.value
+  if (audio) {
+    try {
+      audio.pause()
+    } catch {
+      // 忽略
+    }
+  }
+  stopAllHitsounds()
+  lastHitsoundTime = null
+  isPlaying.value = false
+  hasEnded.value = false
+
+  const sid = getBeatmapSetId()
+  if (!sid) {
+    fullError.value = '缺少谱面集编号，无法下载完整音频'
+    return
+  }
+
+  const cached = fullAudioCache.get(sid)
+  if (cached) {
+    fullMirror.value = cached.provider ?? ''
+    fullLoading.value = false
+    fullProgress.value = 1
+    await playFullAudio(cached.url, startTime, true)
+    return
+  }
+
+  const requestId = ++fullRequestId
+  fullAbortController?.abort()
+  const controller = new AbortController()
+  fullAbortController = controller
+
+  fullLoading.value = true
+  fullProgress.value = 0
+  fullPhase.value = 'download'
+
+  try {
+    const result = await downloadFullBeatmapAudio({
+      sid,
+      audioFilename: mapData.value.map.general?.AudioFilename,
+      signal: controller.signal,
+      onProgress: (value) => {
+        if (requestId === fullRequestId) fullProgress.value = value
+      },
+      onPhase: (phase, mirror) => {
+        if (requestId !== fullRequestId) return
+        fullPhase.value = phase
+        fullMirror.value = mirror
+      },
+    })
+
+    if (requestId !== fullRequestId) return
+
+    const url = URL.createObjectURL(result.blob)
+    rememberFullAudio(sid, {url, provider: result.provider})
+    fullLoading.value = false
+    fullProgress.value = 1
+    fullPhase.value = ''
+    fullMirror.value = result.provider ?? ''
+    await playFullAudio(url, startTime, true)
+  } catch (error) {
+    if (error?.name === 'AbortError' || requestId !== fullRequestId) return
+    fullLoading.value = false
+    fullError.value = error?.message || '完整音频加载失败'
+  } finally {
+    if (requestId === fullRequestId) fullAbortController = null
+  }
+}
+
+const exitFullMode = async () => {
+  fullRequestId++
+  fullAbortController?.abort()
+  fullAbortController = null
+
+  fullLoading.value = false
+  fullProgress.value = 0
+  fullPhase.value = ''
+  fullMirror.value = ''
+  fullError.value = ''
+
+  const wasFull = fullMode.value
+  if (!wasFull) {
+    fullMode.value = false
+    return
+  }
+
+  // 完整 -> 预览：同样按谱面绝对时间换算，而不是直接用歌曲秒数；
+  // 不在预览片段范围内或已经结束，则从头开始。
+  const audio = audioRef.value
+  const fullEnded = hasEnded.value || isAudioAtEnd(audio)
+  const wasPlaying = isPlaying.value && !fullEnded
+  const mapTime = getCurrentMapTime()
+  const previewTime = fullEnded ? 0 : mapTimeToPreviewAudioTime(mapTime)
+
+  fullMode.value = false
+  await restorePreviewAudio(previewTime, wasPlaying)
+}
+
+const toggleFullMode = () => {
+  if (fullMode.value) {
+    void exitFullMode()
+  } else {
+    void enterFullMode()
+  }
+}
+
+
+const retryFullMode = () => {
+  fullError.value = ''
+  void enterFullMode()
+}
+
+const resumeFullPlaybackAfterSwitch = async (wasPlaying) => {
+  if (!fullMode.value || fullLoading.value || fullError.value) return
+
+  const audio = audioRef.value
+  if (!audio) return
+
+  // 完整音频尚未建立（例如首次进入还没走完缓存流程）时重新进入完整谱面模式
+  if (!audioSrc.value.startsWith('blob:')) {
+    await enterFullMode()
+    return
+  }
+
+  audio.playbackRate = previewState.rate || 1
+  audio.volume = previewVolume.value
+
+  try {
+    if (wasPlaying) {
+      if (audio.paused) await audio.play()
+    } else if (!audio.paused) {
+      audio.pause()
+    }
+  } catch {
+    // 自动播放被阻止时保留暂停遮罩
+  }
+}
+
 const beginPreview = async () => {
   const token = ++sessionToken
   const open = previewState.open
+  const keepFullMode = carryFullMode && fullMode.value
+  const fullWasPlaying = keepFullMode && carryFullPlaying
+
+  carryFullMode = false
+  carryFullPlaying = false
 
   if (!open) return
 
@@ -856,14 +1306,15 @@ const beginPreview = async () => {
   resizeCanvas()
   positionPanel()
 
-  resetPreview()
+  resetPreview({keepFullMode})
+  if (!keepFullMode) audioSrc.value = previewState.audioUrl
   loading.value = true
   loadSkinImages()
   ensureAudioContext()
   const hitsoundsPromise = ensureHitsounds()
 
   const audio = audioRef.value
-  if (audio) {
+  if (audio && !keepFullMode) {
     try {
       audio.pause()
       audio.currentTime = 0
@@ -903,7 +1354,9 @@ const beginPreview = async () => {
     syncPanelToAnchor()
     startRenderLoop()
 
-    if (audio && previewState.audioUrl) {
+    if (keepFullMode) {
+      await resumeFullPlaybackAfterSwitch(fullWasPlaying)
+    } else if (audio && previewState.audioUrl) {
       audio.playbackRate = previewState.rate || 1
       audio.volume = previewVolume.value
       try {
@@ -976,9 +1429,10 @@ const drawFrame = (mapTime) => {
 
   const map = mapData.value.map
 
-  // 背景铺满整个可视画布
-  ctx.setTransform(screenScaleX, 0, 0, screenScaleY, 0, 0)
-  ctx.clearRect(0, 0, 512, 384)
+  // 背景直接在设备像素空间绘制；窗口宽高比变化时
+  // 背景不会被非等比拉伸，和 osu! 的“cover”行为一致。
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
   drawBackground()
 
   // 谱面绘制在 inset 的游玩区域内。
@@ -1009,29 +1463,37 @@ const drawPlayfieldBorder = () => {
 }
 
 const drawBackground = () => {
+  const width = ctx.canvas.width
+  const height = ctx.canvas.height
   const image = backgroundImage.value
+
   if (image && image.width > 0 && image.height > 0) {
-    const scale = Math.max(512 / image.width, 384 / image.height)
-    const width = image.width * scale
-    const height = image.height * scale
-    ctx.drawImage(image, (512 - width) / 2, (384 - height) / 2, width, height)
+    const scale = Math.max(width / image.width, height / image.height)
+    const drawWidth = image.width * scale
+    const drawHeight = image.height * scale
+    ctx.drawImage(image, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight)
   } else {
-    const gradient = ctx.createLinearGradient(0, 0, 512, 384)
+    const gradient = ctx.createLinearGradient(0, 0, width, height)
     gradient.addColorStop(0, '#252638')
     gradient.addColorStop(0.55, '#161722')
     gradient.addColorStop(1, '#0d0e14')
     ctx.fillStyle = gradient
-    ctx.fillRect(0, 0, 512, 384)
+    ctx.fillRect(0, 0, width, height)
   }
 
   ctx.fillStyle = 'rgba(8, 10, 16, 0.68)'
-  ctx.fillRect(0, 0, 512, 384)
+  ctx.fillRect(0, 0, width, height)
 
-  const vignette = ctx.createRadialGradient(256, 192, 70, 256, 192, 320)
+  const centerX = width / 2
+  const centerY = height / 2
+  const vignette = ctx.createRadialGradient(
+      centerX, centerY, Math.min(width, height) * 0.18,
+      centerX, centerY, Math.hypot(width, height) * 0.6,
+  )
   vignette.addColorStop(0, 'rgba(0, 0, 0, 0)')
   vignette.addColorStop(1, 'rgba(0, 0, 0, 0.55)')
   ctx.fillStyle = vignette
-  ctx.fillRect(0, 0, 512, 384)
+  ctx.fillRect(0, 0, width, height)
 }
 
 const drawGuideGrid = () => {
@@ -1114,6 +1576,241 @@ const objectAlpha = (object, mapTime, preempt, fadeIn) => {
   return alpha
 }
 
+/* ------------------------------------------------------------------ */
+/* standard 光标                                                        */
+/* ------------------------------------------------------------------ */
+
+// @2x 贴图按一半尺寸绘制，和 osu! 的 skin 规则一致。
+const CURSOR_SIZE = 76
+const CURSOR_MIDDLE_SIZE = 30
+const CURSOR_TRAIL_SIZE = 24
+const CURSOR_TRAIL_STEP_MS = 18
+const CURSOR_TRAIL_COUNT = 12
+
+const smoothStep = (value) => value * value * (3 - 2 * value)
+
+// 按下 / 松开的缩放参考 osu!lazer：
+// OsuCursorContainer 在按键按下时 Expand()、松开时 Contract()，
+// SkinnableCursor 因此把光标放大到 1.2；按下用 OutElasticHalf，
+// 松开用 OutQuad，时长都是 400ms。slider 按住期间保持放大。
+const CURSOR_PRESS_SCALE = 1.2
+const CURSOR_SCALE_ANIM_MS = 400
+const CIRCLE_PRESS_MS = 100
+const CURSOR_PRESS_WINDOW_MS = 1000
+
+const ELASTIC_CONST = (Math.PI * 2) / 0.3
+const ELASTIC_CONST2 = 0.3 / 4
+const ELASTIC_OFFSET_HALF = 2 ** -10 * Math.sin((0.5 - ELASTIC_CONST2) * ELASTIC_CONST)
+
+const easeOutQuad = (value) => 1 - (1 - value) * (1 - value)
+const easeOutElasticHalf = (value) => (
+    2 ** (-10 * value) * Math.sin((0.5 * value - ELASTIC_CONST2) * ELASTIC_CONST)
+    + 1 - ELASTIC_OFFSET_HALF * value
+)
+
+/** 圆圈短暂按下；滑条 / 转盘从开始一直按住到结束 */
+const buildCursorPressTransitions = (map) => {
+  if (map._cursorPressTransitions) return map._cursorPressTransitions
+
+  const events = []
+  for (const object of map.objects) {
+    if (object.isSlider || object.isSpinner) {
+      events.push({time: object.time, delta: 1})
+      events.push({time: object.endTime, delta: -1})
+    } else {
+      events.push({time: object.time, delta: 1})
+      events.push({time: object.time + CIRCLE_PRESS_MS, delta: -1})
+    }
+  }
+  events.sort((a, b) => a.time - b.time || a.delta - b.delta)
+
+  const transitions = []
+  let downCount = 0
+  let pressed = false
+  for (const event of events) {
+    downCount = Math.max(0, downCount + event.delta)
+    const nextPressed = downCount > 0
+    if (nextPressed !== pressed) {
+      transitions.push({time: event.time, pressed: nextPressed})
+      pressed = nextPressed
+    }
+  }
+
+  map._cursorPressTransitions = transitions
+  return transitions
+}
+
+/** 二分找到第一个时间严格大于 time 的转场 */
+const findTransitionIndexAfter = (transitions, time) => {
+  let low = 0
+  let high = transitions.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (transitions[middle].time <= time) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+const animateCursorScale = (from, pressed, elapsed) => {
+  const to = pressed ? CURSOR_PRESS_SCALE : 1
+  if (!(elapsed > 0) || from === to) return from
+  const progress = clamp(0, 1, elapsed / CURSOR_SCALE_ANIM_MS)
+  if (progress >= 1) return to
+  const eased = pressed ? easeOutElasticHalf(progress) : easeOutQuad(progress)
+  return from + (to - from) * eased
+}
+
+/** 光标在 mapTime 的按下缩放；通过回放最近 1 秒的按下 / 松开事件保证 seek 后也一致 */
+const getCursorPressScale = (map, mapTime) => {
+  if (!skinCursorExpand) return 1
+
+  const transitions = buildCursorPressTransitions(map)
+  if (!transitions.length) return 1
+
+  const windowStart = mapTime - CURSOR_PRESS_WINDOW_MS
+  const startIndex = findTransitionIndexAfter(transitions, windowStart)
+  let pressed = startIndex > 0 ? transitions[startIndex - 1].pressed : false
+
+  // 窗口起点之前的状态已经播放完动画，可以直接按目标尺寸作为起点
+  let scale = pressed ? CURSOR_PRESS_SCALE : 1
+  let segmentStart = windowStart
+
+  for (let i = startIndex; i < transitions.length; i++) {
+    const transition = transitions[i]
+    if (transition.time > mapTime) break
+    scale = animateCursorScale(scale, pressed, transition.time - segmentStart)
+    pressed = transition.pressed
+    segmentStart = transition.time
+  }
+
+  return animateCursorScale(scale, pressed, mapTime - segmentStart)
+}
+
+const findObjectIndexAt = (objects, time) => {
+  let low = 0
+  let high = objects.length - 1
+  let result = -1
+
+  while (low <= high) {
+    const middle = (low + high) >> 1
+    if (objects[middle].time <= time) {
+      result = middle
+      low = middle + 1
+    } else {
+      high = middle - 1
+    }
+  }
+  return result
+}
+
+// 转盘期间光标绕中心旋转，模拟 Auto 的打转
+const spinnerCursorPosition = (object, mapTime) => {
+  const radius = 64
+  const angle = ((mapTime - object.time) / 260) * Math.PI * 2
+  return {
+    x: object.x + Math.cos(angle) * radius,
+    y: object.y + Math.sin(angle) * radius,
+  }
+}
+
+const objectEndPosition = (object) => {
+  if (object.isSlider) return getSliderBallPosition(object, object.endTime)
+  if (object.isSpinner) return spinnerCursorPosition(object, object.endTime)
+  return {x: object.x, y: object.y}
+}
+
+/**
+ * 光标在 mapTime 的位置：
+ * - 物件持续时间内：圆圈停在物件上；滑条沿滑条路径移动（含折返）；转盘绕中心旋转
+ * - 物件结束后：按与下一个物件的间距，平滑移动到下一个物件
+ */
+const getCursorPosition = (map, mapTime) => {
+  const objects = map.objects
+  if (!objects.length) return null
+
+  const index = findObjectIndexAt(objects, mapTime)
+  if (index < 0) {
+    const first = objects[0]
+    return {x: first.x, y: first.y}
+  }
+
+  const current = objects[index]
+  if (mapTime <= current.endTime) {
+    if (current.isSlider) return getSliderBallPosition(current, mapTime)
+    if (current.isSpinner) return spinnerCursorPosition(current, mapTime)
+    return {x: current.x, y: current.y}
+  }
+
+  const from = objectEndPosition(current)
+  const next = objects[index + 1]
+  if (!next) return from
+  // 物件时间重叠时没有移动空间，直接落到下一个物件
+  if (next.time <= current.endTime) return {x: next.x, y: next.y}
+
+  const progress = clamp(0, 1, (mapTime - current.endTime) / (next.time - current.endTime))
+  const eased = smoothStep(progress)
+  return {
+    x: from.x + (next.x - from.x) * eased,
+    y: from.y + (next.y - from.y) * eased,
+  }
+}
+
+const drawCursorTrail = (map, mapTime) => {
+  const image = skinImages.cursorTrail
+  if (!image || !image.complete || !image.naturalWidth) return
+
+  // 从远到近绘制，保证靠近光标的点压在上层
+  let lastPosition = null
+  for (let i = CURSOR_TRAIL_COUNT; i >= 1; i--) {
+    const sampleTime = mapTime - i * CURSOR_TRAIL_STEP_MS
+    const position = getCursorPosition(map, sampleTime)
+    if (!position) continue
+    // 光标静止时轨迹点会完全重叠，跳过避免叠出一块亮斑
+    if (lastPosition && Math.hypot(position.x - lastPosition.x, position.y - lastPosition.y) < 0.5) {
+      continue
+    }
+    const alpha = (1 - i / (CURSOR_TRAIL_COUNT + 1)) * 0.55
+    // 轨迹点保留生成时的光标尺寸（lazer 的 NewPartScale 同样如此）
+    const size = CURSOR_TRAIL_SIZE * getCursorPressScale(map, sampleTime)
+    drawCenteredImage(image, position.x, position.y, size, alpha)
+    lastPosition = position
+  }
+}
+
+const drawStandardCursor = (map, mapTime) => {
+  const objects = map.objects
+  if (!objects.length) return
+
+  const first = objects[0]
+  const last = objects[objects.length - 1]
+  if (mapTime < first.time - map.preempt) return
+  if (mapTime > last.endTime + 400) return
+
+  const position = getCursorPosition(map, mapTime)
+  if (!position) return
+
+  drawCursorTrail(map, mapTime)
+
+  const pressScale = getCursorPressScale(map, mapTime)
+  // 只放大 cursor 本体；cursormiddle 在 osu! 里不参与 Expand
+  if (!drawCenteredImage(skinImages.cursor, position.x, position.y, CURSOR_SIZE * pressScale, 1)) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(position.x, position.y, (CURSOR_SIZE / 2) * pressScale, 0, Math.PI * 2)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)'
+    ctx.lineWidth = 2
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(position.x, position.y, 2, 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
+    ctx.fill()
+    ctx.restore()
+  }
+
+  drawCenteredImage(skinImages.cursorMiddle, position.x, position.y, CURSOR_MIDDLE_SIZE, 1)
+}
+
 const drawStandard = (map, mapTime) => {
   const {radius, preempt, fadeIn} = map
 
@@ -1126,7 +1823,7 @@ const drawStandard = (map, mapTime) => {
     if (object.endTime + 250 < mapTime) continue
 
     if (object.isSpinner) {
-      drawSpinner(object, mapTime, preempt)
+      drawSpinner(object, mapTime, preempt, fadeIn)
       continue
     }
 
@@ -1146,6 +1843,8 @@ const drawStandard = (map, mapTime) => {
     const after = getHitAfterState(object, mapTime)
     drawHitCircle(object, radius, alpha, after.scale, after.numberAlpha)
   }
+
+  drawStandardCursor(map, mapTime)
 }
 
 const drawApproachCircle = (object, mapTime, radius, preempt, alpha) => {
@@ -1216,6 +1915,23 @@ const drawComboNumber = (object, radius) => {
   ctx.restore()
 }
 
+// 滑条尾圆圈。折返次数为奇数（slides 为偶数）时滑条结束在起点，
+// 尾圆会先于滑条头绘制，因此天然垫在滑条头下方。
+const drawSliderTail = (object, point, radius, alpha = 1) => {
+  if (alpha <= 0) return
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.beginPath()
+  ctx.arc(point.x, point.y, radius * 0.85, 0, Math.PI * 2)
+  ctx.fillStyle = comboColor(object)
+  ctx.fill()
+  ctx.lineWidth = Math.max(1.2, radius * 0.085)
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+  ctx.stroke()
+  ctx.restore()
+}
+
 const drawSliderPath = (object, mapTime, radius, preempt, fadeIn) => {
   const alpha = objectAlpha(object, mapTime, preempt, fadeIn)
   if (alpha <= 0) return
@@ -1243,15 +1959,11 @@ const drawSliderPath = (object, mapTime, radius, preempt, fadeIn) => {
   ctx.lineWidth = radius * 1.6
   ctx.stroke()
 
-  // 尾巴
-  const endPoint = points[points.length - 1]
-  ctx.beginPath()
-  ctx.arc(endPoint.x, endPoint.y, radius * 0.85, 0, Math.PI * 2)
-  ctx.fillStyle = comboColor(object)
-  ctx.fill()
-  ctx.lineWidth = Math.max(1.2, radius * 0.085)
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-  ctx.stroke()
+  // 尾巴：一次、三次、五次折返（slides 为偶数）时滑条的结束位置
+  // 就是起点，此时尾圆要画在起点，由后面的滑条头盖住；
+  // 其余情况下尾圆仍然在路径终点。
+  const tail = object.slides % 2 === 0 ? points[0] : points[points.length - 1]
+  drawSliderTail(object, tail, radius, alpha)
 
   ctx.restore()
 }
@@ -1320,21 +2032,11 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
           : clamp(0, 1, 1 - (mapTime - lastPassTime) / 60)
   )
 
-  // 起点折返没有「滑条尾圆圈」垫着（真正的滑条头会淡出），
-  // 所以给起点箭头补一个自己的滑条头圆圈，位于箭头下方。
+  // 起点箭头需要圆圈垫着：真正的滑条头早已淡出，而滑条尾圆圈
+  // 只在偶数 slides（结束在起点）时才覆盖到这里。
+  // 和滑条尾复用同一个绘制函数，保持样式一致。
   const drawRepeatCircle = (point, circleAlpha) => {
-    if (circleAlpha <= 0) return
-
-    ctx.save()
-    ctx.globalAlpha = circleAlpha
-    ctx.beginPath()
-    ctx.arc(point.x, point.y, radius * 0.85, 0, Math.PI * 2)
-    ctx.fillStyle = comboColor(object)
-    ctx.fill()
-    ctx.lineWidth = Math.max(1.2, radius * 0.085)
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-    ctx.stroke()
-    ctx.restore()
+    drawSliderTail(object, point, radius, circleAlpha)
   }
 
   const drawArrow = (point, angle, arrowAlpha) => {
@@ -1396,51 +2098,101 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
   }
 }
 
-const drawSpinner = (object, mapTime, preempt) => {
-  if (mapTime < object.time - preempt || mapTime > object.endTime + 250) return
+// 转盘贴图使用 OWC skin 的 legacy new-style 组件。
+// osu!legacy 的 SPRITE_SCALE 是 0.625，stable 的 640x480 换算到
+// 预览的 512x384 还要再乘 0.8，因此统一乘 0.5。
+const SPINNER_SPRITE_SCALE = 0.625 * 0.8
+const SPINNER_MIDDLE_SIZE = (1321 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_MIDDLE2_SIZE = (64 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_SPIN_WIDTH = (686 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_SPIN_HEIGHT = (238 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_CLEAR_WIDTH = (638 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_CLEAR_HEIGHT = (244 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_APPROACH_SIZE = (1150 / 2) * SPINNER_SPRITE_SCALE
+const SPINNER_SPIN_OFFSET_Y = (335 + 45 - 16 - 240) * 0.8
+const SPINNER_CLEAR_OFFSET_Y = (115 + 45 - 16 - 240) * 0.8
+const SPINNER_FADE_IN_MS = 400
+const SPINNER_FADE_OUT_MS = 240
 
-  const duration = Math.max(1, object.endTime - object.time)
-  const progress = clamp(0, 1, (mapTime - object.time) / duration)
-  const rotation = mapTime / 260
-  const color = comboColor(object)
+const drawSpinner = (object, mapTime, preempt, fadeIn) => {
+  if (mapTime < object.time - preempt || mapTime > object.endTime + SPINNER_FADE_OUT_MS) return
 
-  ctx.save()
-  ctx.translate(256, 192)
+  const start = object.time
+  const end = object.endTime
+  const duration = Math.max(1, end - start)
+  const centerX = object.x
+  const centerY = object.y
 
-  ctx.globalAlpha = 0.2
-  ctx.fillStyle = '#ffffff'
-  ctx.beginPath()
-  ctx.arc(0, 0, 118, 0, Math.PI * 2)
-  ctx.fill()
-
-  ctx.globalAlpha = 0.9
-  ctx.lineWidth = 9
-  ctx.lineCap = 'round'
-  for (let i = 0; i < 4; i++) {
-    const start = rotation + (i * Math.PI) / 2
-    ctx.strokeStyle = i % 2 === 0 ? color : 'rgba(255, 255, 255, 0.75)'
-    ctx.beginPath()
-    ctx.arc(0, 0, 100 + Math.sin(rotation * 1.7 + i) * 5, start, start + 0.72)
-    ctx.stroke()
+  // 接近圈：从 preempt 开始收缩，到转盘开始时结束
+  if (mapTime <= start) {
+    const approachAlpha = objectAlpha(object, mapTime, preempt, fadeIn)
+    if (approachAlpha > 0) {
+      const approachProgress = clamp(0, 1, (mapTime - (start - preempt)) / Math.max(1, preempt))
+      const approachScale = 1.86 - 0.86 * approachProgress
+      drawCenteredImage(
+          skinImages.spinnerApproachCircle,
+          centerX, centerY,
+          SPINNER_APPROACH_SIZE * approachScale,
+          approachAlpha,
+      )
+    }
   }
 
-  ctx.globalAlpha = 0.92
-  ctx.fillStyle = 'rgba(10, 12, 18, 0.55)'
-  ctx.beginPath()
-  ctx.arc(0, 0, 70, 0, Math.PI * 2)
-  ctx.fill()
+  // 转盘本体：开始前 400ms 渐入，结束后 240ms 渐出
+  const bodyAlpha = mapTime < start
+      ? clamp(0, 1, (mapTime - (start - SPINNER_FADE_IN_MS)) / SPINNER_FADE_IN_MS)
+      : mapTime <= end
+          ? 1
+          : clamp(0, 1, 1 - (mapTime - end) / SPINNER_FADE_OUT_MS)
+  if (bodyAlpha <= 0) return
 
-  ctx.fillStyle = '#ffffff'
-  ctx.font = '700 22px "Torus Bold", Arial, sans-serif'
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.fillText('SPIN', 0, 0)
+  const middleDrawn = drawCenteredImage(
+      skinImages.spinnerMiddle, centerX, centerY, SPINNER_MIDDLE_SIZE, bodyAlpha,
+  )
+  if (!middleDrawn) {
+    // 贴图缺失时的后备转盘，避免完全没有反馈
+    ctx.save()
+    ctx.globalAlpha = bodyAlpha * 0.35
+    ctx.fillStyle = '#ffffff'
+    ctx.beginPath()
+    ctx.arc(centerX, centerY, 118, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.globalAlpha = bodyAlpha * 0.9
+    ctx.strokeStyle = '#ffffff'
+    ctx.lineWidth = 6
+    ctx.beginPath()
+    ctx.arc(centerX, centerY, 118, 0, Math.PI * 2)
+    ctx.stroke()
+    ctx.restore()
+  }
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.8)'
-  ctx.font = '600 14px "Torus SemiBold", Arial, sans-serif'
-  ctx.fillText(`${Math.round(progress * 100)}%`, 0, 28)
+  // 旋转的中盘
+  const rotation = ((mapTime - start) / 1000) * Math.PI * 4
+  drawCenteredImage(skinImages.spinnerMiddle2, centerX, centerY, SPINNER_MIDDLE2_SIZE, bodyAlpha, rotation)
 
-  ctx.restore()
+  // SPIN 在最后 400ms 淡出，CLEAR 同时淡入
+  const spinFadeLength = Math.min(400, duration)
+  const spinAlpha = bodyAlpha
+      * clamp(0, 1, (mapTime - (start - 200)) / 200)
+      * clamp(0, 1, (end - mapTime) / spinFadeLength)
+  const clearAlpha = bodyAlpha * clamp(0, 1, (mapTime - (end - spinFadeLength)) / 200)
+
+  if (spinAlpha > 0) {
+    drawCenteredImageRect(
+        skinImages.spinnerSpin,
+        centerX, centerY + SPINNER_SPIN_OFFSET_Y,
+        SPINNER_SPIN_WIDTH, SPINNER_SPIN_HEIGHT,
+        spinAlpha,
+    )
+  }
+  if (clearAlpha > 0) {
+    drawCenteredImageRect(
+        skinImages.spinnerClear,
+        centerX, centerY + SPINNER_CLEAR_OFFSET_Y,
+        SPINNER_CLEAR_WIDTH, SPINNER_CLEAR_HEIGHT,
+        clearAlpha,
+    )
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2049,7 +2801,7 @@ const renderLoop = () => {
   requestFrame = requestAnimationFrame(renderLoop)
 
   const audio = audioRef.value
-  let mapTime = previewStart.value
+  let mapTime = fullMode.value ? 0 : previewStart.value
 
   if (audio && Number.isFinite(audio.currentTime)) {
     // b.ppy.sh 的试听音频本身就是从谱面 previewTime 开始的 10 秒片段，
@@ -2080,24 +2832,40 @@ const onKeyDown = (event) => {
   }
 }
 
+const onWindowResize = () => {
+  if (previewState.open) {
+    // 窗口尺寸变化可能跨过 359px 断点，需要让弹框重新按视口计算宽度
+    positionPanel()
+  }
+  requestAnimationFrame(resizeCanvas)
+}
+
 const close = () => closeBeatmapPreview()
 
 onMounted(() => {
   loadSkinConfig()
+  loadInlineSkinImages()
   window.addEventListener('scroll', schedulePanelSync, { passive: true })
-  window.addEventListener('resize', schedulePanelSync)
+  window.addEventListener('resize', onWindowResize)
   document.addEventListener('pointerdown', onDocumentPointerDown, true)
   document.addEventListener('keydown', onKeyDown)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('scroll', schedulePanelSync)
-  window.removeEventListener('resize', schedulePanelSync)
+  window.removeEventListener('resize', onWindowResize)
   if (panelSyncFrame) cancelAnimationFrame(panelSyncFrame)
   document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   document.removeEventListener('keydown', onKeyDown)
   stopRenderLoop()
   if (audioRef.value) audioRef.value.pause()
+  fullRequestId++
+  fullAbortController?.abort()
+  fullAbortController = null
+  for (const entry of fullAudioCache.values()) {
+    URL.revokeObjectURL(entry.url)
+  }
+  fullAudioCache.clear()
 })
 </script>
 
@@ -2113,14 +2881,14 @@ onBeforeUnmount(() => {
             :style="panelStyle"
             role="dialog"
             aria-modal="false"
-            aria-label="谱面试听预览"
+            aria-label="谱面预览"
             tabindex="-1"
             @pointerdown.stop="ensureAudioContext"
             @click.stop
         >
           <audio
               ref="audioRef"
-              :src="previewState.audioUrl"
+              :src="audioSrc"
               preload="auto"
               playsinline
               @loadedmetadata="onAudioLoadedMetadata"
@@ -2142,7 +2910,22 @@ onBeforeUnmount(() => {
           <div class="bp-stage">
             <canvas ref="canvasRef" class="bp-canvas" @click="togglePlayback"></canvas>
 
-            <div v-if="loading" class="bp-overlay">
+            <div v-if="fullLoading" class="bp-overlay bp-overlay--full">
+              <span class="bp-spinner" aria-hidden="true"></span>
+              <span>{{ fullPhaseText }}</span>
+              <button class="bp-link-btn" type="button" @click.stop="exitFullMode">取消</button>
+            </div>
+
+            <div v-else-if="fullError" class="bp-overlay bp-overlay--error bp-overlay--full">
+              <strong>完整谱面加载失败</strong>
+              <span>{{ fullError }}</span>
+              <div class="bp-full-actions">
+                <button class="bp-link-btn" type="button" @click.stop="retryFullMode">重试</button>
+                <button class="bp-link-btn" type="button" @click.stop="exitFullMode">返回试听</button>
+              </div>
+            </div>
+
+            <div v-else-if="loading" class="bp-overlay">
               <span class="bp-spinner" aria-hidden="true"></span>
               <span>正在加载谱面…</span>
             </div>
@@ -2160,15 +2943,31 @@ onBeforeUnmount(() => {
 
             <div
                 v-else-if="showEndedOverlay"
-                class="bp-overlay bp-overlay--play"
-                @click="replayPreview"
+                class="bp-overlay bp-overlay--play bp-overlay--ended"
+                @click.self="replayPreview"
             >
-              <span class="bp-big-play bp-big-play--replay" aria-hidden="true">
-                <svg viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M17.65 6.35A7.958 7.958 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
-                </svg>
-              </span>
-              <span>重新播放</span>
+              <div class="bp-ended-actions">
+                <button class="bp-overlay-action" type="button" @click.stop="replayPreview">
+                  <span class="bp-big-play bp-big-play--replay" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M17.65 6.35A7.958 7.958 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
+                    </svg>
+                  </span>
+                  <span>重新播放</span>
+                </button>
+
+                <button class="bp-overlay-action" type="button" @click.stop="toggleFullMode">
+                  <span class="bp-big-play bp-big-play--icon" aria-hidden="true">
+                    <svg v-if="fullMode" viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
+                    </svg>
+                    <svg v-else viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
+                    </svg>
+                  </span>
+                  <span>{{ fullButtonTitle }}</span>
+                </button>
+              </div>
             </div>
 
             <div
@@ -2181,19 +2980,22 @@ onBeforeUnmount(() => {
                   <path d="M8 6.82v10.36c0 .79.87 1.27 1.54.84l8.14-5.18c.62-.39.62-1.29 0-1.69L9.54 5.98C8.87 5.55 8 6.03 8 6.82z"/>
                 </svg>
               </span>
-              <span>点击播放试听</span>
+              <span>{{ playOverlayText }}</span>
             </div>
 
             <span v-if="mapData && !loading" class="bp-mode">{{ modeLabel }}</span>
-            <span v-if="mapData && isFallbackStart" class="bp-start-tag">歌曲 40% 处</span>
+            <span v-if="mapData && isFallbackStart && !fullMode" class="bp-start-tag">歌曲 40% 处</span>
+            <span v-if="mapData && fullMode && !fullLoading && !fullError" class="bp-start-tag bp-start-tag--full">
+              完整谱面{{ fullMirror ? ` · ${fullMirror}` : '' }}
+            </span>
           </div>
 
           <div class="bp-controls">
             <button
                 class="bp-control-btn"
                 type="button"
-                :aria-label="isPlaying ? '暂停试听' : '播放试听'"
-                :disabled="loading || !!errorMessage || !mapData"
+                :aria-label="isPlaying ? (fullMode ? '暂停完整谱面' : '暂停试听') : (fullMode ? '播放完整谱面' : '播放试听')"
+                :disabled="loading || !!errorMessage || !mapData || fullLoading || !!fullError"
                 @click="togglePlayback"
             >
               <svg v-if="isPlaying" viewBox="0 0 24 24" fill="currentColor">
@@ -2217,23 +3019,40 @@ onBeforeUnmount(() => {
             <div
                 class="bp-progress"
                 role="slider"
-                aria-label="试听进度"
+                :aria-label="progressLabel"
                 :aria-valuenow="Math.round(progress)"
                 aria-valuemin="0"
                 aria-valuemax="100"
                 @click="seekAudio"
             >
               <span class="bp-progress-fill" :style="{ width: `${progress}%` }"></span>
+              <span
+                  v-if="previewMarkerPercent !== null"
+                  class="bp-preview-marker"
+                  :style="{ left: `${previewMarkerPercent}%` }"
+                  aria-hidden="true"
+              ></span>
             </div>
+
+            <span
+                v-if="previewMarkerPercent !== null"
+                class="bp-preview-time"
+                :title="`预览点 ${formatTime(previewStart / 1000)}`"
+                :aria-label="`预览点 ${formatTime(previewStart / 1000)}`"
+            >
+              <span class="bp-preview-time-bar" aria-hidden="true"></span>
+              {{ formatTime(previewStart / 1000) }}
+            </span>
 
             <span class="bp-time">{{ formatTime(audioTime) }} / {{ formatTime(audioDuration) }}</span>
           </div>
 
           <footer class="bp-foot">
             <span class="bp-live" :class="{ 'is-on': isPlaying }"></span>
-            <span class="bp-foot-status">{{ isPlaying ? '试听中' : (audioError ? '音频不可用' : '已暂停') }}</span>
+            <span class="bp-foot-status">{{ footStatusText }}</span>
             <span class="bp-foot-sep"></span>
-            <span v-if="mapData" class="bp-foot-start">
+            <span v-if="fullMode" class="bp-foot-start">完整谱面</span>
+            <span v-else-if="mapData" class="bp-foot-start">
               从 {{ formatTime(previewStart / 1000) }}{{ isFallbackStart ? '（40%）' : '' }}
             </span>
             <span v-else class="bp-foot-start">10 秒</span>
@@ -2321,6 +3140,26 @@ onBeforeUnmount(() => {
               >
               <span class="bp-volume-value">{{ hitsoundVolumePercent }}%</span>
             </div>
+
+            <!-- 外观类似全屏，实际作用是在当前面板里播放完整谱面 -->
+            <button
+                class="bp-fullscreen-btn"
+                :class="{ 'is-active': fullMode }"
+                type="button"
+                :disabled="!mapData || loading || !!errorMessage"
+                :aria-pressed="fullMode"
+                :aria-label="fullButtonTitle"
+                :title="fullButtonTitle"
+                @click="toggleFullMode"
+            >
+              <span v-if="fullLoading" class="bp-spinner bp-spinner--tiny" aria-hidden="true"></span>
+              <svg v-else-if="fullMode" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
+              </svg>
+              <svg v-else viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
+              </svg>
+            </button>
           </footer>
         </section>
       </Transition>
@@ -2486,6 +3325,42 @@ onBeforeUnmount(() => {
   background: rgba(9, 10, 15, 0.44);
 }
 
+.bp-overlay--ended {
+  cursor: pointer;
+}
+
+.bp-ended-actions {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 26px;
+}
+
+.bp-overlay-action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #d8dae4;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.bp-overlay-action:hover .bp-big-play {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.5);
+}
+
+.bp-overlay-action:active .bp-big-play {
+  transform: scale(0.97);
+}
+
 .bp-big-play {
   display: flex;
   align-items: center;
@@ -2505,7 +3380,8 @@ onBeforeUnmount(() => {
   margin-left: 3px;
 }
 
-.bp-big-play--replay svg {
+.bp-big-play--replay svg,
+.bp-big-play--icon svg {
   margin-left: 0;
 }
 
@@ -2516,6 +3392,41 @@ onBeforeUnmount(() => {
   border: 2px solid rgba(255, 255, 255, 0.2);
   border-top-color: #ff66aa;
   animation: bp-spin 0.8s linear infinite;
+}
+
+.bp-spinner--tiny {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+
+.bp-overlay--full {
+  gap: 10px;
+  background: rgba(9, 10, 15, 0.82);
+}
+
+.bp-full-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bp-link-btn {
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.bp-link-btn:hover {
+  background: rgba(255, 102, 170, 0.2);
+  border-color: rgba(255, 102, 170, 0.55);
 }
 
 .bp-mode {
@@ -2543,6 +3454,12 @@ onBeforeUnmount(() => {
   color: #ffb3d3;
   font-size: 10px;
   pointer-events: none;
+}
+
+.bp-start-tag--full {
+  background: rgba(102, 204, 255, 0.14);
+  border-color: rgba(102, 204, 255, 0.42);
+  color: #b7e4ff;
 }
 
 .bp-controls {
@@ -2589,8 +3506,42 @@ onBeforeUnmount(() => {
   height: 6px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
-  overflow: hidden;
+  overflow: visible;
   cursor: pointer;
+}
+
+/* 完整谱面时间轴上的 10 秒试听起点 */
+.bp-preview-marker {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 14px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: #8fd0ff;
+  box-shadow: 0 0 6px rgba(143, 208, 255, 0.75);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.bp-preview-time {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  color: #8fd0ff;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.bp-preview-time-bar {
+  width: 2px;
+  height: 10px;
+  border-radius: 1px;
+  background: currentColor;
+  box-shadow: 0 0 5px rgba(143, 208, 255, 0.6);
 }
 
 .bp-progress::after {
@@ -2733,6 +3684,47 @@ onBeforeUnmount(() => {
 }
 
 .bp-sound-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.bp-fullscreen-btn {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 1px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #c9cbd6;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+}
+
+.bp-fullscreen-btn:hover:not(:disabled) {
+  color: #ff66aa;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.bp-fullscreen-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.bp-fullscreen-btn.is-active {
+  color: #ff66aa;
+  background: rgba(255, 102, 170, 0.16);
+}
+
+.bp-fullscreen-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.bp-fullscreen-btn svg {
   width: 13px;
   height: 13px;
 }
@@ -2887,6 +3879,24 @@ onBeforeUnmount(() => {
 @keyframes bp-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+
+/* 面板在窄屏会被压到 280px 左右：收紧 footer，避免完整谱面按钮被裁掉 */
+@media (max-width: 359px) {
+  .bp-foot {
+    gap: 4px;
+  }
+
+  .bp-foot-start,
+  .bp-foot-status,
+  .bp-foot-sep,
+  .bp-preview-time {
+    display: none;
+  }
+
+  .bp-volume-range--compact {
+    width: 30px;
   }
 }
 

@@ -1320,6 +1320,23 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
           : clamp(0, 1, 1 - (mapTime - lastPassTime) / 60)
   )
 
+  // 起点折返没有「滑条尾圆圈」垫着（真正的滑条头会淡出），
+  // 所以给起点箭头补一个自己的滑条头圆圈，位于箭头下方。
+  const drawRepeatCircle = (point, circleAlpha) => {
+    if (circleAlpha <= 0) return
+
+    ctx.save()
+    ctx.globalAlpha = circleAlpha
+    ctx.beginPath()
+    ctx.arc(point.x, point.y, radius * 0.85, 0, Math.PI * 2)
+    ctx.fillStyle = comboColor(object)
+    ctx.fill()
+    ctx.lineWidth = Math.max(1.2, radius * 0.085)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+    ctx.stroke()
+    ctx.restore()
+  }
+
   const drawArrow = (point, angle, arrowAlpha) => {
     if (arrowAlpha <= 0) return
 
@@ -1345,10 +1362,15 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
 
   const slides = Math.max(1, object.slides)
   const duration = object.duration
-  // 奇数次折返结束在终点，偶数次结束在起点；
-  // 因此终点/起点各自最后一次被经过的时间不同。
-  const endLastPass = object.endTime - (slides % 2 === 0 ? duration : 0)
-  const startLastPass = object.endTime - (slides % 2 === 1 ? duration : 0)
+  // 折返箭头只应该存在到该点「最后一次作为折返点」为止。
+  // 滑条最后一段不会再折返，因此不能按最后一次经过来算，否则
+  // 结束时会在滑条尾（或起点尾）多留一个箭头。
+  //
+  // 终点作为折返点的时间：slides 为偶数时是 endTime - duration，
+  // 为奇数时是 endTime - 2 * duration（最后一次经过的 endTime 是结束，不是折返）。
+  // 起点同理，奇偶互换。
+  const endArrowFadeAt = object.endTime - (slides % 2 === 1 ? duration * 2 : duration)
+  const startArrowFadeAt = object.endTime - (slides % 2 === 0 ? duration * 2 : duration)
 
   const last = points[points.length - 1]
   const beforeLast = points[points.length - 2] ?? points[0]
@@ -1356,17 +1378,20 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
   drawArrow(
       last,
       Math.atan2(last.y - beforeLast.y, last.x - beforeLast.x) + Math.PI,
-      alpha * fadeAfterLastPass(endLastPass),
+      alpha * fadeAfterLastPass(endArrowFadeAt),
   )
 
-  // 两次以上折返时，起点也有箭头，指向轨道前进方向
+  // 两次以上折返时，起点也有箭头，指向轨道前进方向。
+  // 起点箭头下面垫一个自己的圆圈，这样真正的滑条头淡出后箭头不会悬空。
   if (object.slides > 2) {
     const first = points[0]
     const second = points[1] ?? last
+    const startArrowAlpha = alpha * fadeAfterLastPass(startArrowFadeAt)
+    drawRepeatCircle(first, startArrowAlpha)
     drawArrow(
         first,
         Math.atan2(second.y - first.y, second.x - first.x),
-        alpha * fadeAfterLastPass(startLastPass),
+        startArrowAlpha,
     )
   }
 }

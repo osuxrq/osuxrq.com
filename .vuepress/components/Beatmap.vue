@@ -2,8 +2,9 @@
 <script setup>
 import {computed, onMounted, ref} from 'vue'
 import LazyImage from "./LazyImage.vue";
-import {useAudioStore} from "../constants/audioStore.js";
 import {getStarColor} from "../constants/star.js";
+import {previewState, toggleBeatmapPreview} from "../constants/beatmapPreview.js";
+import {unlockHitsoundAudio} from "../constants/osuHitsounds.js";
 import {getModInfo, getPlaybackRate, parseMods} from "../constants/mod.js";
 import {aliasQuery} from "../constants/stringUtil.js"
 
@@ -114,7 +115,8 @@ const alias = computed(() => props.alias ?? aliasQuery.search(parsedData.value.t
 const statusColor = computed(() => getStarColor(props.star));
 
 const backgroundColor = computed(() => {
-  if (props.color != null && props.color.toString().startsWith('#')) {
+  // 只要 props.color 不为空，就直接使用它传入的值
+  if (props.color != null && props.color !== '') {
     return props.color
   } else {
     return getStarColor(props.star)
@@ -250,33 +252,46 @@ const difficultyItems = computed(() => {
   }))
 });
 
-// 试听组件
-const { state: audioState, currentSrc, playAudio } = useAudioStore()
+// 试听预览
+const playbackRate = computed(() => getPlaybackRate(parsedMods.value))
 
-const currentAudioUrl = computed(() => {
-  const sid = props.sid?.toString() ?? '0'
-  return sid !== '0' ? `https://b.ppy.sh/preview/${sid}.mp3` : ''
+const hasValidSid = computed(() => {
+  const sid = props.sid?.toString() ?? ''
+  return !!sid && sid !== '0'
+})
+
+// 当前卡片对应的预览面板 key：优先用谱面 ID，避免同 set 的不同难度互相干扰
+const previewKey = computed(() => {
+  if (props.bid != null && props.bid !== '' && props.bid !== '0') return `b${props.bid}`
+  return `s${props.sid ?? ''}-${props.star ?? ''}-${props.preview ?? ''}`
 })
 
 // 判断当前卡片是否正在播放
-// 只用 currentSrc（src 变化时才通知）而不是整个 state，避免音量等变化唤醒全部卡片
-const isCurrentPlaying = computed(() => {
-  return currentSrc.value === currentAudioUrl.value && audioState.isPlaying
-})
+// 只依赖预览状态里的 key / playing，避免音量等全局状态变化唤醒全部卡片
+const isPreviewOpen = computed(() => previewState.open && previewState.key === previewKey.value)
+const isCurrentPlaying = computed(() => isPreviewOpen.value && previewState.playing)
 
-const playbackRate = computed(() => getPlaybackRate(parsedMods.value))
+// 点击触发预览面板（面板由 root component 统一渲染）
+const handlePreviewPlay = (event) => {
+  if (!hasValidSid.value || disabled.value) return
 
-// 点击触发播放/暂停
-const handlePreviewPlay = () => {
-  if (!currentAudioUrl.value) return
+  // 必须在真实点击事件里解锁 AudioContext，否则部分浏览器会一直是 suspended
+  unlockHitsoundAudio()
 
-  const aliasText = alias ? ` (${alias || ''})` : ''
-
-  const audioTitle = parsedData.value.title
-      ? `${parsedData.value.artist || ''} - ${parsedData.value.title}${aliasText}`
-      : `Beatmap ${props.sid}`
-
-  playAudio(currentAudioUrl.value, audioTitle, playbackRate.value)
+  toggleBeatmapPreview({
+    key: previewKey.value,
+    sid: props.sid,
+    bid: props.bid,
+    preview: props.preview,
+    title: parsedData.value.title,
+    artist: parsedData.value.artist,
+    creator: parsedData.value.creator,
+    difficulty: parsedData.value.difficulty,
+    mode: props.mode,
+    star: props.star,
+    rate: playbackRate.value,
+    targetUrl: targetUrl.value,
+  }, event?.currentTarget)
 }
 
 </script>
@@ -355,8 +370,10 @@ const handlePreviewPlay = () => {
        <!-- 试听按钮 -->
        <span
            class="preview-play-btn"
-           @click.stop.prevent="props.sid && !disabled && handlePreviewPlay()"
-           :title="props.sid ? (disabled ? '谱面已被禁用，无法试听' : (isCurrentPlaying ? '暂停试听' : `试听 ${parsedData.title || props.sid}`)) : '谱面不可用'"
+           :class="{ 'is-active': isPreviewOpen }"
+           @click.stop.prevent="hasValidSid && !disabled && handlePreviewPlay($event)"
+           :aria-expanded="isPreviewOpen"
+           :title="hasValidSid ? (disabled ? '谱面已被禁用，无法试听' : (isPreviewOpen ? '收起谱面预览' : `试听 ${parsedData.title || props.sid}`)) : '谱面不可用'"
        >
         <!-- 状态 1: 正在播放中，显示暂停图标 -->
         <svg v-if="isCurrentPlaying" viewBox="0 0 24 24" :fill="statusColor" class="pause-icon">
@@ -970,6 +987,18 @@ const handlePreviewPlay = () => {
 
 .preview-play-btn:active {
   transform: scale(0.95);
+}
+
+/* 预览面板打开时高亮播放键 */
+.preview-play-btn.is-active {
+  background: rgba(255, 102, 170, 0.85);
+  color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(255, 102, 170, 0.25), 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.preview-play-btn.is-active:hover {
+  background: rgba(255, 102, 170, 1);
+  color: #ffffff;
 }
 
 /* SVG 播放图标微调居中 */

@@ -88,6 +88,9 @@ const skinImages = {
   hitcircleOverlay: null,
   approachCircle: null,
   repeatArrow: null,
+  cursor: null,
+  cursorMiddle: null,
+  cursorTrail: null,
 }
 let skinImagesLoading = false
 
@@ -104,6 +107,7 @@ const MANIA_PREEMPT_MS = 410
 // 若 skin.ini 里确实提供了 [Mania] ColourN，则优先使用它；
 // 这份 OWC skin.ini 没有 [Mania] 段，因此走下面的白/粉/黄规则。
 let maniaSkinColours = []
+let skinCursorExpand = true
 let skinConfigLoaded = false
 
 const parseManiaColours = (text) => {
@@ -125,6 +129,12 @@ const parseManiaColours = (text) => {
   return colours.filter(Boolean)
 }
 
+// osu! 的 CursorExpand 默认开启，只有显式写 0 才关闭
+const parseCursorExpand = (text) => {
+  const match = text.match(/^\s*CursorExpand\s*:\s*(.+)$/im)
+  return match ? !/^0$/.test(match[1].trim()) : true
+}
+
 const loadSkinConfig = async () => {
   if (skinConfigLoaded) return
   skinConfigLoaded = true
@@ -134,6 +144,7 @@ const loadSkinConfig = async () => {
       return response.text()
     })
     maniaSkinColours = parseManiaColours(text)
+    skinCursorExpand = parseCursorExpand(text)
   } catch {
     maniaSkinColours = []
   }
@@ -431,6 +442,9 @@ const loadSkinImages = () => {
   load('hitcircleOverlay', 'hitcircleoverlay@2x.png')
   load('approachCircle', 'approachcircle@2x.png')
   load('repeatArrow', 'reversearrow@2x.png')
+  load('cursor', 'cursor@2x.png')
+  load('cursorMiddle', 'cursormiddle@2x.png')
+  load('cursorTrail', 'cursortrail.png')
 }
 
 const drawCenteredImage = (image, x, y, size, alpha = 1, rotation = 0) => {
@@ -1114,6 +1128,241 @@ const objectAlpha = (object, mapTime, preempt, fadeIn) => {
   return alpha
 }
 
+/* ------------------------------------------------------------------ */
+/* standard 光标                                                        */
+/* ------------------------------------------------------------------ */
+
+// @2x 贴图按一半尺寸绘制，和 osu! 的 skin 规则一致。
+const CURSOR_SIZE = 76
+const CURSOR_MIDDLE_SIZE = 30
+const CURSOR_TRAIL_SIZE = 24
+const CURSOR_TRAIL_STEP_MS = 18
+const CURSOR_TRAIL_COUNT = 12
+
+const smoothStep = (value) => value * value * (3 - 2 * value)
+
+// 按下 / 松开的缩放参考 osu!lazer：
+// OsuCursorContainer 在按键按下时 Expand()、松开时 Contract()，
+// SkinnableCursor 因此把光标放大到 1.2；按下用 OutElasticHalf，
+// 松开用 OutQuad，时长都是 400ms。slider 按住期间保持放大。
+const CURSOR_PRESS_SCALE = 1.2
+const CURSOR_SCALE_ANIM_MS = 400
+const CIRCLE_PRESS_MS = 100
+const CURSOR_PRESS_WINDOW_MS = 1000
+
+const ELASTIC_CONST = (Math.PI * 2) / 0.3
+const ELASTIC_CONST2 = 0.3 / 4
+const ELASTIC_OFFSET_HALF = 2 ** -10 * Math.sin((0.5 - ELASTIC_CONST2) * ELASTIC_CONST)
+
+const easeOutQuad = (value) => 1 - (1 - value) * (1 - value)
+const easeOutElasticHalf = (value) => (
+    2 ** (-10 * value) * Math.sin((0.5 * value - ELASTIC_CONST2) * ELASTIC_CONST)
+    + 1 - ELASTIC_OFFSET_HALF * value
+)
+
+/** 圆圈短暂按下；滑条 / 转盘从开始一直按住到结束 */
+const buildCursorPressTransitions = (map) => {
+  if (map._cursorPressTransitions) return map._cursorPressTransitions
+
+  const events = []
+  for (const object of map.objects) {
+    if (object.isSlider || object.isSpinner) {
+      events.push({time: object.time, delta: 1})
+      events.push({time: object.endTime, delta: -1})
+    } else {
+      events.push({time: object.time, delta: 1})
+      events.push({time: object.time + CIRCLE_PRESS_MS, delta: -1})
+    }
+  }
+  events.sort((a, b) => a.time - b.time || a.delta - b.delta)
+
+  const transitions = []
+  let downCount = 0
+  let pressed = false
+  for (const event of events) {
+    downCount = Math.max(0, downCount + event.delta)
+    const nextPressed = downCount > 0
+    if (nextPressed !== pressed) {
+      transitions.push({time: event.time, pressed: nextPressed})
+      pressed = nextPressed
+    }
+  }
+
+  map._cursorPressTransitions = transitions
+  return transitions
+}
+
+/** 二分找到第一个时间严格大于 time 的转场 */
+const findTransitionIndexAfter = (transitions, time) => {
+  let low = 0
+  let high = transitions.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (transitions[middle].time <= time) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+const animateCursorScale = (from, pressed, elapsed) => {
+  const to = pressed ? CURSOR_PRESS_SCALE : 1
+  if (!(elapsed > 0) || from === to) return from
+  const progress = clamp(0, 1, elapsed / CURSOR_SCALE_ANIM_MS)
+  if (progress >= 1) return to
+  const eased = pressed ? easeOutElasticHalf(progress) : easeOutQuad(progress)
+  return from + (to - from) * eased
+}
+
+/** 光标在 mapTime 的按下缩放；通过回放最近 1 秒的按下 / 松开事件保证 seek 后也一致 */
+const getCursorPressScale = (map, mapTime) => {
+  if (!skinCursorExpand) return 1
+
+  const transitions = buildCursorPressTransitions(map)
+  if (!transitions.length) return 1
+
+  const windowStart = mapTime - CURSOR_PRESS_WINDOW_MS
+  const startIndex = findTransitionIndexAfter(transitions, windowStart)
+  let pressed = startIndex > 0 ? transitions[startIndex - 1].pressed : false
+
+  // 窗口起点之前的状态已经播放完动画，可以直接按目标尺寸作为起点
+  let scale = pressed ? CURSOR_PRESS_SCALE : 1
+  let segmentStart = windowStart
+
+  for (let i = startIndex; i < transitions.length; i++) {
+    const transition = transitions[i]
+    if (transition.time > mapTime) break
+    scale = animateCursorScale(scale, pressed, transition.time - segmentStart)
+    pressed = transition.pressed
+    segmentStart = transition.time
+  }
+
+  return animateCursorScale(scale, pressed, mapTime - segmentStart)
+}
+
+const findObjectIndexAt = (objects, time) => {
+  let low = 0
+  let high = objects.length - 1
+  let result = -1
+
+  while (low <= high) {
+    const middle = (low + high) >> 1
+    if (objects[middle].time <= time) {
+      result = middle
+      low = middle + 1
+    } else {
+      high = middle - 1
+    }
+  }
+  return result
+}
+
+// 转盘期间光标绕中心旋转，模拟 Auto 的打转
+const spinnerCursorPosition = (object, mapTime) => {
+  const radius = 64
+  const angle = ((mapTime - object.time) / 260) * Math.PI * 2
+  return {
+    x: object.x + Math.cos(angle) * radius,
+    y: object.y + Math.sin(angle) * radius,
+  }
+}
+
+const objectEndPosition = (object) => {
+  if (object.isSlider) return getSliderBallPosition(object, object.endTime)
+  if (object.isSpinner) return spinnerCursorPosition(object, object.endTime)
+  return {x: object.x, y: object.y}
+}
+
+/**
+ * 光标在 mapTime 的位置：
+ * - 物件持续时间内：圆圈停在物件上；滑条沿滑条路径移动（含折返）；转盘绕中心旋转
+ * - 物件结束后：按与下一个物件的间距，平滑移动到下一个物件
+ */
+const getCursorPosition = (map, mapTime) => {
+  const objects = map.objects
+  if (!objects.length) return null
+
+  const index = findObjectIndexAt(objects, mapTime)
+  if (index < 0) {
+    const first = objects[0]
+    return {x: first.x, y: first.y}
+  }
+
+  const current = objects[index]
+  if (mapTime <= current.endTime) {
+    if (current.isSlider) return getSliderBallPosition(current, mapTime)
+    if (current.isSpinner) return spinnerCursorPosition(current, mapTime)
+    return {x: current.x, y: current.y}
+  }
+
+  const from = objectEndPosition(current)
+  const next = objects[index + 1]
+  if (!next) return from
+  // 物件时间重叠时没有移动空间，直接落到下一个物件
+  if (next.time <= current.endTime) return {x: next.x, y: next.y}
+
+  const progress = clamp(0, 1, (mapTime - current.endTime) / (next.time - current.endTime))
+  const eased = smoothStep(progress)
+  return {
+    x: from.x + (next.x - from.x) * eased,
+    y: from.y + (next.y - from.y) * eased,
+  }
+}
+
+const drawCursorTrail = (map, mapTime) => {
+  const image = skinImages.cursorTrail
+  if (!image || !image.complete || !image.naturalWidth) return
+
+  // 从远到近绘制，保证靠近光标的点压在上层
+  let lastPosition = null
+  for (let i = CURSOR_TRAIL_COUNT; i >= 1; i--) {
+    const sampleTime = mapTime - i * CURSOR_TRAIL_STEP_MS
+    const position = getCursorPosition(map, sampleTime)
+    if (!position) continue
+    // 光标静止时轨迹点会完全重叠，跳过避免叠出一块亮斑
+    if (lastPosition && Math.hypot(position.x - lastPosition.x, position.y - lastPosition.y) < 0.5) {
+      continue
+    }
+    const alpha = (1 - i / (CURSOR_TRAIL_COUNT + 1)) * 0.55
+    // 轨迹点保留生成时的光标尺寸（lazer 的 NewPartScale 同样如此）
+    const size = CURSOR_TRAIL_SIZE * getCursorPressScale(map, sampleTime)
+    drawCenteredImage(image, position.x, position.y, size, alpha)
+    lastPosition = position
+  }
+}
+
+const drawStandardCursor = (map, mapTime) => {
+  const objects = map.objects
+  if (!objects.length) return
+
+  const first = objects[0]
+  const last = objects[objects.length - 1]
+  if (mapTime < first.time - map.preempt) return
+  if (mapTime > last.endTime + 400) return
+
+  const position = getCursorPosition(map, mapTime)
+  if (!position) return
+
+  drawCursorTrail(map, mapTime)
+
+  const pressScale = getCursorPressScale(map, mapTime)
+  // 只放大 cursor 本体；cursormiddle 在 osu! 里不参与 Expand
+  if (!drawCenteredImage(skinImages.cursor, position.x, position.y, CURSOR_SIZE * pressScale, 1)) {
+    ctx.save()
+    ctx.beginPath()
+    ctx.arc(position.x, position.y, (CURSOR_SIZE / 2) * pressScale, 0, Math.PI * 2)
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)'
+    ctx.lineWidth = 2
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(position.x, position.y, 2, 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)'
+    ctx.fill()
+    ctx.restore()
+  }
+
+  drawCenteredImage(skinImages.cursorMiddle, position.x, position.y, CURSOR_MIDDLE_SIZE, 1)
+}
+
 const drawStandard = (map, mapTime) => {
   const {radius, preempt, fadeIn} = map
 
@@ -1146,6 +1395,8 @@ const drawStandard = (map, mapTime) => {
     const after = getHitAfterState(object, mapTime)
     drawHitCircle(object, radius, alpha, after.scale, after.numberAlpha)
   }
+
+  drawStandardCursor(map, mapTime)
 }
 
 const drawApproachCircle = (object, mapTime, radius, preempt, alpha) => {
@@ -1216,6 +1467,23 @@ const drawComboNumber = (object, radius) => {
   ctx.restore()
 }
 
+// 滑条尾圆圈。折返次数为奇数（slides 为偶数）时滑条结束在起点，
+// 尾圆会先于滑条头绘制，因此天然垫在滑条头下方。
+const drawSliderTail = (object, point, radius, alpha = 1) => {
+  if (alpha <= 0) return
+
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.beginPath()
+  ctx.arc(point.x, point.y, radius * 0.85, 0, Math.PI * 2)
+  ctx.fillStyle = comboColor(object)
+  ctx.fill()
+  ctx.lineWidth = Math.max(1.2, radius * 0.085)
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+  ctx.stroke()
+  ctx.restore()
+}
+
 const drawSliderPath = (object, mapTime, radius, preempt, fadeIn) => {
   const alpha = objectAlpha(object, mapTime, preempt, fadeIn)
   if (alpha <= 0) return
@@ -1243,15 +1511,11 @@ const drawSliderPath = (object, mapTime, radius, preempt, fadeIn) => {
   ctx.lineWidth = radius * 1.6
   ctx.stroke()
 
-  // 尾巴
-  const endPoint = points[points.length - 1]
-  ctx.beginPath()
-  ctx.arc(endPoint.x, endPoint.y, radius * 0.85, 0, Math.PI * 2)
-  ctx.fillStyle = comboColor(object)
-  ctx.fill()
-  ctx.lineWidth = Math.max(1.2, radius * 0.085)
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-  ctx.stroke()
+  // 尾巴：一次、三次、五次折返（slides 为偶数）时滑条的结束位置
+  // 就是起点，此时尾圆要画在起点，由后面的滑条头盖住；
+  // 其余情况下尾圆仍然在路径终点。
+  const tail = object.slides % 2 === 0 ? points[0] : points[points.length - 1]
+  drawSliderTail(object, tail, radius, alpha)
 
   ctx.restore()
 }
@@ -1320,21 +1584,11 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
           : clamp(0, 1, 1 - (mapTime - lastPassTime) / 60)
   )
 
-  // 起点折返没有「滑条尾圆圈」垫着（真正的滑条头会淡出），
-  // 所以给起点箭头补一个自己的滑条头圆圈，位于箭头下方。
+  // 起点箭头需要圆圈垫着：真正的滑条头早已淡出，而滑条尾圆圈
+  // 只在偶数 slides（结束在起点）时才覆盖到这里。
+  // 和滑条尾复用同一个绘制函数，保持样式一致。
   const drawRepeatCircle = (point, circleAlpha) => {
-    if (circleAlpha <= 0) return
-
-    ctx.save()
-    ctx.globalAlpha = circleAlpha
-    ctx.beginPath()
-    ctx.arc(point.x, point.y, radius * 0.85, 0, Math.PI * 2)
-    ctx.fillStyle = comboColor(object)
-    ctx.fill()
-    ctx.lineWidth = Math.max(1.2, radius * 0.085)
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-    ctx.stroke()
-    ctx.restore()
+    drawSliderTail(object, point, radius, circleAlpha)
   }
 
   const drawArrow = (point, angle, arrowAlpha) => {

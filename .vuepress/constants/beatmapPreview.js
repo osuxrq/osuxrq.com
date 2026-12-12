@@ -31,6 +31,11 @@ const state = reactive({
   previewAudioFormat: 'ogg',
   anchor: null,
   playing: false,
+  /**
+   * 卡片按钮在 0.5s 内被再次点击时递增：
+   * 预览面板收到后立即放弃试听音频，切换到完整谱面模式。
+   */
+  fullRequest: 0,
 })
 
 // DOM 元素不放进 reactive，避免 Vue 去代理整个节点
@@ -108,14 +113,26 @@ export function openBeatmapPreview(payload, element) {
   state.previewAudioFormat = PREVIEW_AUDIO_FORMAT
   state.anchor = toRect(element)
   state.playing = false
+  state.fullRequest = 0
   state.open = true
 
   anchorElement = element ?? null
 }
 
+/**
+ * 请求当前预览面板立即切换到完整谱面模式。
+ * 只递增请求计数，真正的切换由 BeatmapPreview 在数据就绪后处理。
+ */
+export function requestBeatmapPreviewFullMode() {
+  if (!state.open) return false
+  state.fullRequest += 1
+  return true
+}
+
 export function closeBeatmapPreview() {
   state.open = false
   state.playing = false
+  state.fullRequest = 0
   anchorElement = null
 }
 
@@ -144,6 +161,8 @@ export function updateBeatmapPreview(payload) {
   state.audioUrl = buildAudioUrl(sid)
   state.previewAudioFormat = PREVIEW_AUDIO_FORMAT
   state.playing = false
+  // 难度切换是一次新的加载，清掉之前已经消费过的双击请求
+  state.fullRequest = 0
 }
 
 /**

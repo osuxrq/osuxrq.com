@@ -24,6 +24,14 @@ const OSZ_MIRRORS = [
 ]
 
 const AUDIO_EXTENSIONS = ['.mp3', '.ogg', '.wav']
+const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.gif']
+const IMAGE_MIME_TYPES = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+}
 
 const EOCD_SIGNATURE = 0x06054b50
 const CENTRAL_SIGNATURE = 0x02014b50
@@ -282,6 +290,22 @@ const inflateRaw = async (bytes) => {
   return new Response(stream).arrayBuffer()
 }
 
+/** 解压 .osz 里的单个文件 */
+const extractEntryBytes = async (view, entry) => {
+  const compressed = extractCompressedData(view, entry)
+
+  if (entry.method === 0) {
+    return compressed.buffer.slice(
+        compressed.byteOffset,
+        compressed.byteOffset + compressed.byteLength,
+    )
+  }
+  if (entry.method === 8) {
+    return inflateRaw(compressed)
+  }
+  throw new Error(`不支持的压缩方式（${entry.method}）`)
+}
+
 /**
  * 从 .osz 的 ArrayBuffer 中取出谱面音频。
  * @returns {Promise<{blob: Blob, filename: string, format: string}>}
@@ -292,20 +316,8 @@ export const extractAudioFromOsz = async (buffer, audioFilename) => {
   const entry = pickAudioEntry(entries, audioFilename)
   if (!entry) throw new Error('谱面包里没有找到音频文件')
 
-  const compressed = extractCompressedData(view, entry)
+  const audioBuffer = await extractEntryBytes(view, entry)
   const extension = extensionOf(entry.name)
-
-  let audioBuffer
-  if (entry.method === 0) {
-    audioBuffer = compressed.buffer.slice(
-        compressed.byteOffset,
-        compressed.byteOffset + compressed.byteLength,
-    )
-  } else if (entry.method === 8) {
-    audioBuffer = await inflateRaw(compressed)
-  } else {
-    throw new Error(`不支持的压缩方式（${entry.method}）`)
-  }
 
   // 后缀可能和实际内容不一致，优先相信文件头
   const format = detectAudioFormat(audioBuffer) || formatOfExtension(extension)
@@ -320,12 +332,40 @@ export const extractAudioFromOsz = async (buffer, audioFilename) => {
 }
 
 /**
- * 按镜像顺序下载完整谱面的 .osz，并解压出谱面音频。
+ * 从 .osz 中取出 [Events] 引用的背景图。
+ * @returns {Promise<{blob: Blob, filename: string}|null>}
+ */
+export const extractBackgroundFromOsz = async (buffer, backgroundFilename) => {
+  const wanted = backgroundFilename?.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() || ''
+  if (!wanted) return null
+
+  const view = new DataView(buffer)
+  const entries = readCentralDirectory(view)
+  const wantedName = fileNameOf(wanted)
+  const entry = entries.find((item) => item.name.toLowerCase() === wanted)
+      ?? entries.find((item) => fileNameOf(item.name.toLowerCase()) === wantedName)
+
+  if (!entry || !IMAGE_EXTENSIONS.includes(extensionOf(entry.name))) return null
+
+  const imageBuffer = await extractEntryBytes(view, entry)
+  const extension = extensionOf(entry.name)
+
+  return {
+    blob: new Blob([imageBuffer], {
+      type: IMAGE_MIME_TYPES[extension] || 'application/octet-stream',
+    }),
+    filename: entry.name,
+  }
+}
+
+/**
+ * 按镜像顺序下载完整谱面的 .osz，并解压出谱面音频 / 背景图。
  * 音频可能是 mp3 / ogg / wav，实际格式由 detectAudioFormat 判断。
  *
  * @param {object} options
  * @param {string} options.sid 谱面集 id
  * @param {string} [options.audioFilename] .osu 的 AudioFilename
+ * @param {string} [options.backgroundFilename] .osu 的 [Events] 背景图
  * @param {(progress: number) => void} [options.onProgress] 0..1
  * @param {(phase: 'download'|'extract', mirror: string) => void} [options.onPhase]
  * @param {AbortSignal} [options.signal]
@@ -333,6 +373,7 @@ export const extractAudioFromOsz = async (buffer, audioFilename) => {
 export async function downloadFullBeatmapAudio({
   sid,
   audioFilename,
+  backgroundFilename,
   onProgress,
   onPhase,
   signal,
@@ -350,7 +391,10 @@ export async function downloadFullBeatmapAudio({
       const buffer = await downloadArrayBuffer(mirror.buildUrl(sid), {onProgress, signal})
       onPhase?.('extract', mirror.name)
       const audio = await extractAudioFromOsz(buffer, audioFilename)
-      return {...audio, provider: mirror.name}
+      // 背景图缺失不应该影响完整音频播放
+      const background = await extractBackgroundFromOsz(buffer, backgroundFilename)
+          .catch(() => null)
+      return {...audio, background, provider: mirror.name}
     } catch (error) {
       if (error?.name === 'AbortError') throw error
       lastError = error

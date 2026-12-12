@@ -28,6 +28,8 @@ import {
   DEFAULT_SKIN_BASE,
   getHitsoundAudioContext,
   getObjectHitSounds,
+  getSliderEdgeHitSounds,
+  getSliderEdgeTimes,
   getSliderTickTimes,
   loadHitsounds,
   playHitsound,
@@ -57,6 +59,8 @@ const audioError = ref(false)
 const isPlaying = ref(false)
 const hasEnded = ref(false)
 const backgroundImage = ref(null)
+// fullsize 完整图加载完成前先用 cover 兜底，之后淡入完整图
+const backgroundFullImage = ref(null)
 
 const audioSrc = ref('')
 // 完整谱面模式（不是全屏）：换用完整歌曲，并从当前试听对应的位置继续播放
@@ -86,7 +90,7 @@ const effectiveRate = computed(() => (
 ))
 
 const fullButtonTitle = computed(() => (
-    fullMode.value ? '恢复预览谱面' : '播放完整谱面'
+    fullMode.value ? '回到预览模式' : '进入完整模式'
 ))
 
 const footStatusText = computed(() => {
@@ -133,6 +137,10 @@ let ctx = null
 let sessionToken = 0
 let requestFrame = 0
 let backgroundToken = 0
+let backgroundFadeStart = 0
+
+// 完整背景图的淡入时长
+const BACKGROUND_FADE_MS = 500
 let anchorBaseRect = null
 let panelSideLocked = false
 let positionedKey = ''
@@ -250,22 +258,45 @@ const getManiaLaneColors = (columns, specialStyle = false) => {
   return colors
 }
 
-const colorWithAlpha = (color, alpha) => {
-  if (!color) return `rgba(255, 255, 255, ${alpha})`
+const parseColorChannels = (color) => {
+  if (typeof color !== 'string') return null
+
   if (color.startsWith('#')) {
     const hex = color.slice(1)
     const expanded = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex
+    if (expanded.length !== 6) return null
     const value = Number.parseInt(expanded, 16)
-    if (!Number.isFinite(value)) return color
-    return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`
+    if (!Number.isFinite(value)) return null
+    return [(value >> 16) & 255, (value >> 8) & 255, value & 255]
   }
+
   const match = color.match(/rgba?\(([^)]+)\)/)
-  if (match) {
-    const [r, g, b] = match[1].split(',').map((v) => Number(v.trim()))
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`
-  }
-  return color
+  if (!match) return null
+  const channels = match[1].split(',').slice(0, 3).map((v) => Number.parseFloat(v.trim()))
+  if (channels.length < 3 || channels.some((v) => !Number.isFinite(v))) return null
+  return channels.map((v) => clamp(0, 255, v))
 }
+
+const colorWithAlpha = (color, alpha) => {
+  if (!color) return `rgba(255, 255, 255, ${alpha})`
+  const channels = parseColorChannels(color)
+  if (!channels) return color
+  return `rgba(${channels[0]}, ${channels[1]}, ${channels[2]}, ${alpha})`
+}
+
+// 滑条轨道样式（近似 osu! 默认皮肤的 SliderBody）：
+// 轨道使用连击色本身，边缘不透明度 0.8，向中心线性降到 0.3，
+// 在深色游玩区上自然形成“中心偏暗、边界为目标色”的径向渐变。
+// 外圈白色描边单独保持 1.0 不透明度；轨道主体再整体乘 0.6。
+// 把 SLIDER_TRACK_OPACITY 改成 1 即可恢复不透明轨道主体。
+const SLIDER_TRACK_OPACITY = 0.6
+const SLIDER_TRACK_STEPS = 64
+const SLIDER_TRACK_EDGE_OPACITY = 0.8
+const SLIDER_TRACK_CENTRE_OPACITY = 0.3
+const SLIDER_TRACK_MIN_WIDTH_SCALE = 0.02
+const SLIDER_TRACK_WIDTH_RATIO = 1.6
+const SLIDER_TRACK_OUTLINE_RATIO = 1.84
+const SLIDER_TRACK_MAX_SPRITE_PIXELS = 1_200_000
 
 // 打击音效
 let audioContext = null
@@ -478,17 +509,47 @@ const resizeCanvas = () => {
 const loadBackground = (sid) => {
   const token = ++backgroundToken
   backgroundImage.value = null
+  backgroundFullImage.value = null
+  backgroundFadeStart = 0
   if (!sid || sid === '0') return
 
+  // 预览模式只需要 cover：它通常已被谱面卡片的背景缓存，可以立即显示。
+  // 完整模式的真实背景图会从 .osz 里解压，见 applyFullBackground。
   const image = new Image()
   image.decoding = 'async'
   image.onload = () => {
     if (token === backgroundToken) backgroundImage.value = image
   }
-  image.onerror = () => {
-    if (token === backgroundToken) backgroundImage.value = null
-  }
   image.src = `https://assets.ppy.sh/beatmaps/${sid}/covers/cover.jpg`
+}
+
+/**
+ * 完整模式使用 .osz 里 [Events] 引用的真实背景图。
+ * 图片解码完成后从 cover 淡入；预览模式不会绘制它。
+ */
+const applyFullBackground = (url) => {
+  if (!url) return
+
+  if (backgroundFullImage.value) {
+    backgroundFadeStart = performance.now()
+    return
+  }
+
+  const token = backgroundToken
+  const image = new Image()
+  image.decoding = 'async'
+  image.onload = () => {
+    if (token !== backgroundToken) return
+    backgroundFullImage.value = image
+    if (fullMode.value) backgroundFadeStart = performance.now()
+  }
+  image.src = url
+}
+
+/** .osz 里没有可用背景图时，完整模式退回 assets 上的 fullsize 封面 */
+const applyFullsizeCoverFallback = (sid) => {
+  if (!sid) return
+  applyFullBackground(`https://assets.ppy.sh/beatmaps/${sid}/covers/fullsize.jpg`)
 }
 
 const loadSkinImages = () => {
@@ -874,6 +935,11 @@ const hitsoundVolume = (object, time = object.time) => {
 // 实测 Green Greens 在试听和完整模式下音效都略微早于歌曲，最终取 10ms。
 // 正数让音效更晚，负数更早；可按实际听感微调。
 const HITSOUND_OUTPUT_OFFSET = 0.01
+
+// 完整模式走 WebAudio，歌曲和音效本来就同钟；但实测音乐仍比音效快，
+// 所以排程时把完整模式的音效整体提前 15ms。正数更晚，负数更早。
+const FULL_HITSOUND_OFFSET = -0.015
+
 const HITSOUND_LOOKAHEAD_MS = 250
 
 // 完整歌曲走 WebAudio 时，画面是 rAF 采样后下一帧才显示，会比正在发声的
@@ -945,6 +1011,33 @@ const playSliderTickSounds = (
   }
 }
 
+// 折返点和滑条尾同样有边缘打击音效（edgeSounds），
+// 缺省时沿用滑条自身的 hitSound。滑条头由 playObjectHitSound 负责。
+const playSliderEdgeSounds = (
+    object,
+    mapTime,
+    playbackRate,
+    outputTime,
+    outputOffset = HITSOUND_OUTPUT_OFFSET,
+) => {
+  if (!audioContext || !hitsoundBuffers) return
+
+  for (const { time, edgeIndex } of getSliderEdgeTimes(object)) {
+    const delay = (time - mapTime) / 1000 / playbackRate
+    const when = outputTime + delay + outputOffset
+    for (const [setName, type] of getSliderEdgeHitSounds(object, edgeIndex)) {
+      playHitsound(
+          audioContext,
+          hitsoundBuffers,
+          setName,
+          type,
+          hitsoundVolume(object, time),
+          when,
+      )
+    }
+  }
+}
+
 const triggerHitsounds = (map, mapTime) => {
   if (!isPlaying.value || !hitsoundBuffers || !audioContext || hitsoundVolumePercent.value <= 0) {
     lastHitsoundTime = mapTime
@@ -978,7 +1071,7 @@ const triggerHitsounds = (map, mapTime) => {
   const outputTime = playsInWebAudio ? audioContext.currentTime : getOutputContextTime()
   // 完整歌曲和音效在同一个 AudioContext 里，排程已经是精确的；
   // 试听片段是独立 <audio>，沿用调好的 10ms 校准值。
-  const hitsoundOutputOffset = playsInWebAudio ? 0 : HITSOUND_OUTPUT_OFFSET
+  const hitsoundOutputOffset = playsInWebAudio ? FULL_HITSOUND_OFFSET : HITSOUND_OUTPUT_OFFSET
   // 试听片段从 previewStart 开始，早于片段的物件不属于本次播放。
   // 不能只靠 mapTime 过滤：带 latency 补偿时 mapTime 会小于 previewStart，
   // 这些“片段之前”的物件会在歌曲真正开始前就触发音效。
@@ -997,6 +1090,7 @@ const triggerHitsounds = (map, mapTime) => {
     playObjectHitSound(object, when)
     if (object.isSlider) {
       playSliderTickSounds(object, mapTime, playbackRate, outputTime, hitsoundOutputOffset)
+      playSliderEdgeSounds(object, mapTime, playbackRate, outputTime, hitsoundOutputOffset)
     }
   }
 
@@ -1213,11 +1307,14 @@ const resetPreview = ({keepFullMode = false} = {}) => {
     setPreviewPlaying(false)
   }
   backgroundImage.value = null
+  backgroundFullImage.value = null
+  backgroundFadeStart = 0
   lastHitsoundTime = null
 }
 
 const endPreview = () => {
   sessionToken++
+  pendingFullMode = false
   stopRenderLoop()
   if (audioRef.value) {
     audioRef.value.pause()
@@ -1295,6 +1392,7 @@ const rememberFullAudio = (sid, entry) => {
     if (oldEntry?.url && oldEntry.url !== audioRef.value?.src) {
       URL.revokeObjectURL(oldEntry.url)
     }
+    if (oldEntry?.backgroundUrl) URL.revokeObjectURL(oldEntry.backgroundUrl)
   }
 }
 
@@ -1455,7 +1553,11 @@ const playFullAudio = async (url, startTime = 0, shouldPlay = true) => {
   }
 }
 
-const enterFullMode = async () => {
+/**
+ * @param {number|null} startMapTime 指定进入完整模式时的谱面时间；
+ * 省略时从当前试听位置继续。卡片双击入口传 0，直接从歌曲开头播放。
+ */
+const enterFullMode = async (startMapTime = null) => {
   if (!mapData.value) return
 
   // 预览 -> 完整：始终按谱面绝对时间映射到完整音频。
@@ -1463,11 +1565,14 @@ const enterFullMode = async () => {
   // 所以照样能换算出完整歌曲里的续播点；不能因为片段结束就回到 0:00。
   // 完整音频的实际格式要等下载/解压完才知道，所以这里先记下谱面时间，
   // 等确定格式、能取到对应 offset 之后再换算成音频时间。
-  const resumeMapTime = getCurrentMapTime()
+  const resumeMapTime = Number.isFinite(startMapTime) ? startMapTime : getCurrentMapTime()
 
   fullMode.value = true
   fullError.value = ''
   fullMirror.value = ''
+
+  // 已经解压过的背景图直接重新淡入；没加载过则等 .osz 下载完成后处理
+  if (backgroundFullImage.value) backgroundFadeStart = performance.now()
 
   const audio = audioRef.value
   if (audio) {
@@ -1512,6 +1617,8 @@ const enterFullMode = async () => {
     fullMirror.value = cached.provider ?? ''
     fullLoading.value = false
     fullProgress.value = 1
+    if (cached.backgroundUrl) applyFullBackground(cached.backgroundUrl)
+    else applyFullsizeCoverFallback(sid)
     await startFullAudio(cached, cached.format)
     return
   }
@@ -1529,6 +1636,7 @@ const enterFullMode = async () => {
     const result = await downloadFullBeatmapAudio({
       sid,
       audioFilename: mapData.value.map.general?.AudioFilename,
+      backgroundFilename: mapData.value.map.backgroundFilename,
       signal: controller.signal,
       onProgress: (value) => {
         if (requestId === fullRequestId) fullProgress.value = value
@@ -1543,13 +1651,19 @@ const enterFullMode = async () => {
     if (requestId !== fullRequestId) return
 
     const url = URL.createObjectURL(result.blob)
+    const backgroundUrl = result.background?.blob
+        ? URL.createObjectURL(result.background.blob)
+        : ''
     rememberFullAudio(sid, {
       url,
       blob: result.blob,
       provider: result.provider,
       format: result.format,
+      backgroundUrl,
     })
     fullMirror.value = result.provider ?? ''
+    if (backgroundUrl) applyFullBackground(backgroundUrl)
+    else applyFullsizeCoverFallback(sid)
     await startFullAudio({url, blob: result.blob}, result.format)
   } catch (error) {
     if (error?.name === 'AbortError' || requestId !== fullRequestId) return
@@ -1649,11 +1763,71 @@ const resumeFullPlaybackAfterSwitch = async (wasPlaying) => {
   }
 }
 
+// 双击入口的完整模式请求：如果谱面数据还在加载，先记下来，
+// 数据就绪后跳过试听音频直接进入完整模式；否则立即放弃试听音频。
+let pendingFullMode = false
+let fullModeShortcutInFlight = false
+
+/** 停止并释放试听音频，双击切完整模式时不再需要它 */
+const abandonPreviewAudio = () => {
+  const audio = audioRef.value
+  if (audio) {
+    try {
+      audio.pause()
+    } catch {
+      // 忽略
+    }
+    try {
+      audio.removeAttribute('src')
+      audio.load()
+    } catch {
+      // 忽略
+    }
+  }
+
+  audioSrc.value = ''
+  stopAllHitsounds()
+  lastHitsoundTime = null
+  isPlaying.value = false
+  hasEnded.value = false
+  setPreviewPlaying(false)
+}
+
+const enterFullModeFromShortcut = async () => {
+  if (!previewState.open || fullMode.value || fullLoading.value) return
+
+  // 数据还没加载好时不能立刻切完整模式，等 beginPreview 完成后处理
+  if (!mapData.value || loading.value) {
+    pendingFullMode = true
+    return
+  }
+
+  if (fullModeShortcutInFlight) return
+  fullModeShortcutInFlight = true
+  pendingFullMode = false
+
+  try {
+    abandonPreviewAudio()
+    // 双击入口直接从歌曲开头播放，不再沿用试听片段的进度
+    await enterFullMode(0)
+  } finally {
+    fullModeShortcutInFlight = false
+  }
+}
+
+watch(() => previewState.fullRequest, (value, oldValue) => {
+  // 打开 / 关闭面板时计数器会归零，只有真正递增才是新的完整模式请求
+  if (!previewState.open || value <= oldValue || value <= 0) return
+  void enterFullModeFromShortcut()
+})
+
 const beginPreview = async () => {
   const token = ++sessionToken
   const open = previewState.open
   const keepFullMode = carryFullMode && fullMode.value
   const fullWasPlaying = keepFullMode && carryFullPlaying
+
+  pendingFullMode = false
 
   carryFullMode = false
   carryFullPlaying = false
@@ -1687,7 +1861,6 @@ const beginPreview = async () => {
   positionPanel()
 
   resetPreview({keepFullMode})
-  if (!keepFullMode) audioSrc.value = previewState.audioUrl
   loading.value = true
   loadSkinImages()
   ensureAudioContext()
@@ -1726,6 +1899,13 @@ const beginPreview = async () => {
     isFallbackStart.value = data.fallback
     loading.value = false
     loadBackground(previewState.sid)
+    // 同谱面集内切难度会保留完整模式：把已解压的完整背景重新挂上
+    if (keepFullMode && fullMode.value) {
+      const fullSid = getBeatmapSetId()
+      const cachedFull = fullSid ? fullAudioCache.get(fullSid) : null
+      if (cachedFull?.backgroundUrl) applyFullBackground(cachedFull.backgroundUrl)
+      else if (cachedFull) applyFullsizeCoverFallback(fullSid)
+    }
     void refreshDifficultyIndex(data.bid, token)
 
     await nextTick()
@@ -1736,7 +1916,14 @@ const beginPreview = async () => {
 
     if (keepFullMode) {
       await resumeFullPlaybackAfterSwitch(fullWasPlaying)
+    } else if (pendingFullMode || previewState.fullRequest > 0) {
+      // 加载期间收到了双击请求：此时试听音频还没开始加载，直接进完整模式
+      await enterFullModeFromShortcut()
     } else if (audio && previewState.audioUrl) {
+      // 普通单击入口：到这里才开始加载试听音频，避免双击时产生无用的请求
+      audioSrc.value = previewState.audioUrl
+      await nextTick()
+      if (token !== sessionToken) return
       audio.playbackRate = effectiveRate.value
       audio.volume = previewVolume.value
       try {
@@ -1857,12 +2044,41 @@ const drawBackground = () => {
   const width = ctx.canvas.width
   const height = ctx.canvas.height
   const image = backgroundImage.value
+  const fullImage = backgroundFullImage.value
+  // 预览模式始终只画 cover；完整模式才叠加谱面文件夹里的真实背景
+  const fullActive = fullMode.value && !!fullImage && fullImage.width > 0
+  const progress = fullActive
+      ? clamp(0, 1, (performance.now() - backgroundFadeStart) / BACKGROUND_FADE_MS)
+      : 0
 
-  if (image && image.width > 0 && image.height > 0) {
-    const scale = Math.max(width / image.width, height / image.height)
-    const drawWidth = image.width * scale
-    const drawHeight = image.height * scale
-    ctx.drawImage(image, (width - drawWidth) / 2, (height - drawHeight) / 2, drawWidth, drawHeight)
+  if ((image && image.width > 0) || fullActive) {
+    const drawCover = (source, alpha = 1) => {
+      if (!source || source.width <= 0 || source.height <= 0) return
+      const scale = Math.max(width / source.width, height / source.height)
+      const drawWidth = source.width * scale
+      const drawHeight = source.height * scale
+      if (alpha < 1) {
+        ctx.save()
+        ctx.globalAlpha = alpha
+      }
+      ctx.drawImage(
+          source,
+          (width - drawWidth) / 2,
+          (height - drawHeight) / 2,
+          drawWidth,
+          drawHeight,
+      )
+      if (alpha < 1) ctx.restore()
+    }
+
+    // 完整图完全淡入后就不再重复绘制底下的 cover
+    if (image && (!fullActive || progress < 1)) drawCover(image)
+
+    if (fullActive) {
+      // smoothstep，让完整图的淡入更自然
+      const eased = progress * progress * (3 - 2 * progress)
+      drawCover(fullImage, eased)
+    }
   } else {
     const gradient = ctx.createLinearGradient(0, 0, width, height)
     gradient.addColorStop(0, '#252638')
@@ -2262,6 +2478,138 @@ const drawApproachCircle = (object, mapTime, radius, preempt, alpha) => {
 
 const comboColor = (object) => COMBO_COLORS[object.comboIndex % COMBO_COLORS.length]
 
+const traceSliderTrack = (context, points) => {
+  context.beginPath()
+  context.moveTo(points[0].x, points[0].y)
+  for (let i = 1; i < points.length; i++) context.lineTo(points[i].x, points[i].y)
+}
+
+/**
+ * 把一条滑条轨道渲染成离屏贴图并缓存。
+ *
+ * 参考 osu! 默认皮肤的 SliderBody：轨道由边缘到中心的不透明度渐变组成，
+ * 而不是一条纯色带。这里用同心描边逐层“擦除 + 重画”来控制每一环的最终
+ * 不透明度，避免半透明描边层层叠加后中心越来越不透明。
+ * 烘成贴图后每帧只需要 drawImage，窗口尺寸变化时会自动重建。
+ */
+const getSliderTrackSprite = (object, radius) => {
+  const path = buildSliderPath(object)
+  const points = path.points
+  if (points.length < 2) return null
+
+  const mapScale = Math.min(playfield.scaleX, playfield.scaleY)
+  if (!(mapScale > 0)) return null
+
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const point of points) {
+    if (point.x < minX) minX = point.x
+    if (point.y < minY) minY = point.y
+    if (point.x > maxX) maxX = point.x
+    if (point.y > maxY) maxY = point.y
+  }
+
+  const padding = radius * SLIDER_TRACK_OUTLINE_RATIO * 0.5 + 2
+  minX -= padding
+  minY -= padding
+  maxX += padding
+  maxY += padding
+
+  const spriteWidth = maxX - minX
+  const spriteHeight = maxY - minY
+  if (!(spriteWidth > 0) || !(spriteHeight > 0)) return null
+
+  // 分辨率跟随游玩区缩放，同时限制单张贴图的总像素数：
+  // 全屏时一条斜穿整个游玩区的长滑条很容易占用过多显存。
+  const areaLimit = Math.sqrt(SLIDER_TRACK_MAX_SPRITE_PIXELS / (spriteWidth * spriteHeight))
+  const renderScale = clamp(0.5, Math.min(2.5, areaLimit), mapScale)
+
+  const cached = object._sliderTrackSprite
+  if (
+    cached
+    && cached.scale === renderScale
+    && cached.radius === radius
+    && cached.trackOpacity === SLIDER_TRACK_OPACITY
+  ) {
+    return cached
+  }
+
+  const width = Math.max(1, Math.ceil(spriteWidth * renderScale))
+  const height = Math.max(1, Math.ceil(spriteHeight * renderScale))
+
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (!context) return null
+
+  context.setTransform(
+      renderScale, 0, 0, renderScale,
+      -minX * renderScale, -minY * renderScale,
+  )
+  context.lineCap = 'round'
+  context.lineJoin = 'round'
+
+  // 1. 外圈白色描边保持 1.0 不透明度，并挖掉内部，避免它透到轨道主体下面。
+  context.strokeStyle = 'rgba(255, 255, 255, 1)'
+  context.lineWidth = radius * SLIDER_TRACK_OUTLINE_RATIO
+  traceSliderTrack(context, points)
+  context.stroke()
+
+  context.globalCompositeOperation = 'destination-out'
+  context.strokeStyle = '#000000'
+  context.lineWidth = radius * SLIDER_TRACK_WIDTH_RATIO
+  traceSliderTrack(context, points)
+  context.stroke()
+  context.globalCompositeOperation = 'source-over'
+
+  // 2. 轨道主体：连击色不变，从边缘 0.8 向中心线性降到 0.3，
+  //    再整体乘 SLIDER_TRACK_OPACITY。每一环先擦掉内部再重画，
+  //    这样最终不透明度就是设定值，而不是多层叠加后的结果。
+  const accentColour = comboColor(object)
+  for (let i = 0; i < SLIDER_TRACK_STEPS; i++) {
+    const progress = Math.pow(i / (SLIDER_TRACK_STEPS - 1), 1.15)
+    const widthScale = 1 - progress * (1 - SLIDER_TRACK_MIN_WIDTH_SCALE)
+    const lineWidth = radius * SLIDER_TRACK_WIDTH_RATIO * widthScale
+
+    if (i > 0) {
+      context.globalCompositeOperation = 'destination-out'
+      context.globalAlpha = 1
+      context.strokeStyle = '#000000'
+      context.lineWidth = lineWidth
+      traceSliderTrack(context, points)
+      context.stroke()
+      context.globalCompositeOperation = 'source-over'
+    }
+
+    const ringOpacity = SLIDER_TRACK_EDGE_OPACITY
+        - (SLIDER_TRACK_EDGE_OPACITY - SLIDER_TRACK_CENTRE_OPACITY) * progress
+    context.globalAlpha = ringOpacity * SLIDER_TRACK_OPACITY
+    context.strokeStyle = accentColour
+    context.lineWidth = lineWidth
+    traceSliderTrack(context, points)
+    context.stroke()
+  }
+
+  context.globalAlpha = 1
+  context.globalCompositeOperation = 'source-over'
+
+  const sprite = {
+    canvas,
+    x: minX,
+    y: minY,
+    width: spriteWidth,
+    height: spriteHeight,
+    scale: renderScale,
+    radius,
+    trackOpacity: SLIDER_TRACK_OPACITY,
+  }
+  object._sliderTrackSprite = sprite
+  return sprite
+}
+
 const drawHitCircle = (object, radius, alpha = 1, scale = 1, numberAlpha = 1) => {
   if (alpha <= 0) return
 
@@ -2306,64 +2654,20 @@ const drawComboNumber = (object, radius) => {
   ctx.restore()
 }
 
-// 滑条尾圆圈。折返次数为奇数（slides 为偶数）时滑条结束在起点，
-// 尾圆会先于滑条头绘制，因此天然垫在滑条头下方。
-const drawSliderTail = (object, point, radius, alpha = 1) => {
-  if (alpha <= 0) return
-
-  ctx.save()
-  ctx.globalAlpha = alpha
-  ctx.beginPath()
-  ctx.arc(point.x, point.y, radius * 0.85, 0, Math.PI * 2)
-  ctx.fillStyle = comboColor(object)
-  ctx.fill()
-  ctx.lineWidth = Math.max(1.2, radius * 0.085)
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-  ctx.stroke()
-  ctx.restore()
-}
-
 const drawSliderPath = (object, mapTime, radius, preempt, fadeIn) => {
   const alpha = objectAlpha(object, mapTime, preempt, fadeIn)
   if (alpha <= 0) return
 
-  const path = buildSliderPath(object)
-  const points = path.points
-  if (points.length < 2) return
-
   ctx.save()
   ctx.globalAlpha = alpha
-  ctx.lineCap = 'round'
-  ctx.lineJoin = 'round'
 
-  ctx.beginPath()
-  ctx.moveTo(points[0].x, points[0].y)
-  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y)
-
-  // 滑条轨道宽度与 hitcircle 对齐：
-  // 外圈白边约为 1.84r，内部连击色轨道约为 1.6r（r = hitcircle 半径）。
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-  ctx.lineWidth = radius * 1.84
-  ctx.stroke()
-
-  ctx.strokeStyle = comboColor(object)
-  ctx.lineWidth = radius * 1.6
-  ctx.stroke()
-
-  // 尾巴：最终停在路径终点（slides 为奇数）或起点（slides 为偶数）。
-  const tail = object.slides % 2 === 0 ? points[0] : points[points.length - 1]
-
-  // 最终位置本身也是折返点时，折返箭头会压在尾圆上面，尾圆不能提前透出来。
-  // 尾圆在滑条球「倒数第二次到达最终位置」时立刻显示：
-  // 此时该位置上的折返箭头正好开始淡出，滑条球也必然压在该点上，不会突兀。
-  // endTime - 2 * duration 就是倒数第二次到达最终位置的时刻：
-  // 最终在尾端时是倒数第二次到尾端，最终在起点时是倒数第二次回到起点。
-  let tailAlpha = alpha
-  if (object.slides >= 3 && object.duration > 0) {
-    const tailRevealAt = object.endTime - object.duration * 2
-    if (mapTime < tailRevealAt) tailAlpha = 0
+  // 轨道使用预渲染贴图：主体是 osu! 风格的连击色透明度渐变
+  //（边缘 0.8 → 中心 0.3，再乘 SLIDER_TRACK_OPACITY），
+  // 白色描边已经在贴图内保持 1.0 不透明度。
+  const sprite = getSliderTrackSprite(object, radius)
+  if (sprite) {
+    ctx.drawImage(sprite.canvas, sprite.x, sprite.y, sprite.width, sprite.height)
   }
-  drawSliderTail(object, tail, radius, tailAlpha)
 
   ctx.restore()
 }
@@ -3262,6 +3566,7 @@ onBeforeUnmount(() => {
   fullAbortController = null
   for (const entry of fullAudioCache.values()) {
     if (entry.url) URL.revokeObjectURL(entry.url)
+    if (entry.backgroundUrl) URL.revokeObjectURL(entry.backgroundUrl)
   }
   fullAudioCache.clear()
 })
@@ -3286,7 +3591,7 @@ onBeforeUnmount(() => {
         >
           <audio
               ref="audioRef"
-              :src="audioSrc"
+              :src="audioSrc || undefined"
               preload="auto"
               playsinline
               @loadedmetadata="onAudioLoadedMetadata"
@@ -3356,11 +3661,10 @@ onBeforeUnmount(() => {
 
                 <button class="bp-overlay-action" type="button" @click.stop="toggleFullMode">
                   <span class="bp-big-play bp-big-play--icon" aria-hidden="true">
-                    <svg v-if="fullMode" viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
-                    </svg>
-                    <svg v-else viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path :d="fullMode ? 'M4 7L9 12L4 17' : 'M9 7L4 12L9 17'"/>
+                      <path :d="fullMode ? 'M20 7L15 12L20 17' : 'M15 7L20 12L15 17'"/>
                     </svg>
                   </span>
                   <span>{{ fullButtonTitle }}</span>
@@ -3548,9 +3852,9 @@ onBeforeUnmount(() => {
               <span class="bp-volume-value">{{ hitsoundVolumePercent }}%</span>
             </div>
 
-            <!-- 外观类似全屏，实际作用是在当前面板里播放完整谱面 -->
+            <!-- 在当前面板里切换完整谱面 / 预览模式 -->
             <button
-                class="bp-fullscreen-btn"
+                class="bp-mode-switch-btn"
                 :class="{ 'is-active': fullMode }"
                 type="button"
                 :disabled="!mapData || loading || !!errorMessage"
@@ -3560,11 +3864,10 @@ onBeforeUnmount(() => {
                 @click="toggleFullMode"
             >
               <span v-if="fullLoading" class="bp-spinner bp-spinner--tiny" aria-hidden="true"></span>
-              <svg v-else-if="fullMode" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/>
-              </svg>
-              <svg v-else viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path :d="fullMode ? 'M4 7L9 12L4 17' : 'M9 7L4 12L9 17'"/>
+                <path :d="fullMode ? 'M20 7L15 12L20 17' : 'M15 7L20 12L15 17'"/>
               </svg>
             </button>
           </footer>
@@ -4084,7 +4387,7 @@ onBeforeUnmount(() => {
   height: 13px;
 }
 
-.bp-fullscreen-btn {
+.bp-mode-switch-btn {
   flex: none;
   display: flex;
   align-items: center;
@@ -4101,26 +4404,26 @@ onBeforeUnmount(() => {
   transition: color 0.15s ease, background 0.15s ease, transform 0.15s ease;
 }
 
-.bp-fullscreen-btn:hover:not(:disabled) {
+.bp-mode-switch-btn:hover:not(:disabled) {
   color: #ff66aa;
   background: rgba(255, 255, 255, 0.12);
 }
 
-.bp-fullscreen-btn:active:not(:disabled) {
+.bp-mode-switch-btn:active:not(:disabled) {
   transform: scale(0.94);
 }
 
-.bp-fullscreen-btn.is-active {
+.bp-mode-switch-btn.is-active {
   color: #ff66aa;
   background: rgba(255, 102, 170, 0.16);
 }
 
-.bp-fullscreen-btn:disabled {
+.bp-mode-switch-btn:disabled {
   opacity: 0.4;
   cursor: default;
 }
 
-.bp-fullscreen-btn svg {
+.bp-mode-switch-btn svg {
   width: 13px;
   height: 13px;
 }

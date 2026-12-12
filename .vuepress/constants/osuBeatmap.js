@@ -83,6 +83,24 @@ const parseHitSample = (value) => {
   }
 }
 
+/** 滑条每个边缘（头 / 折返 / 尾）的 hitSound */
+const parseSliderEdgeSounds = (value) => {
+  if (!value) return []
+  return value.split('|').map((sound) => int(sound, 0))
+}
+
+/** 滑条每个边缘的采样组，格式为 `normalSet:additionSet` */
+const parseSliderEdgeSets = (value) => {
+  if (!value) return []
+  return value.split('|').map((entry) => {
+    const [normalSet, additionSet] = entry.split(':')
+    return {
+      normalSet: int(normalSet, 0),
+      additionSet: int(additionSet, 0),
+    }
+  })
+}
+
 /**
  * @param {string} text .osu 文件内容
  * @returns {object} 解析后的谱面
@@ -97,6 +115,7 @@ export function parseOsuFile(text) {
   const difficulty = {}
   const timing = []
   const objects = []
+  let backgroundFilename = ''
 
   let section = ''
   const lines = text.split(/\r?\n/)
@@ -116,6 +135,16 @@ export function parseOsuFile(text) {
       if (!pair) continue
       if (section === 'General') general[pair[0]] = pair[1]
       else if (section === 'Metadata') metadata[pair[0]] = pair[1]
+      continue
+    }
+
+    if (section === 'Events' && !backgroundFilename) {
+      // 背景事件：0,0,"bg.jpg",x,y（也可能是 Background,0,"bg.jpg"）
+      const parts = line.split(',')
+      const eventType = parts[0]?.trim()
+      if (parts.length >= 3 && (eventType === '0' || eventType === 'Background')) {
+        backgroundFilename = (parts[2] || '').trim().replace(/^"(.*)"$/, '$1')
+      }
       continue
     }
 
@@ -240,6 +269,8 @@ export function parseOsuFile(text) {
     preempt,
     fadeIn,
     stackLeniency,
+    // [Events] 里引用的谱面背景图，完整模式会从 .osz 中取这个文件
+    backgroundFilename,
     previewTime: hasPreviewTime ? rawPreviewTime : -1,
     previewStart: hasPreviewTime ? rawPreviewTime : null,
     title: metadata.Title || '',
@@ -296,6 +327,8 @@ function parseHitObject(line) {
     }).filter(Boolean)
     object.slides = Math.max(1, int(parts[6], 1))
     object.pixelLength = Math.max(0, num(parts[7], 0))
+    object.edgeSounds = parseSliderEdgeSounds(parts[8])
+    object.edgeSets = parseSliderEdgeSets(parts[9])
     object.hitSample = parseHitSample(parts[10])
   } else if (object.isSpinner) {
     object.endTime = Math.max(object.time, int(parts[5], object.time))

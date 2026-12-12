@@ -97,24 +97,75 @@ export async function loadHitsounds(context, base = DEFAULT_SKIN_BASE) {
 
 const sampleSetName = (number) => SAMPLE_SET_NAMES[number] || 'normal'
 
-/**
- * 一个 note 实际要播放的命中音效。
- * 与 osu! 默认行为一致：有 whistle/clap/finish 时不再额外叠 hitnormal。
- */
-export function getObjectHitSounds(object) {
-  const additionSet = sampleSetName(object.additionSampleSet)
-  const normalSet = sampleSetName(object.normalSampleSet)
+const collectHitSounds = (hitSound, normalSet, additionSet) => {
   const sounds = []
 
-  if (object.hitSound & 2) sounds.push([additionSet, 'hitwhistle'])
-  if (object.hitSound & 4) sounds.push([additionSet, 'hitfinish'])
-  if (object.hitSound & 8) sounds.push([additionSet, 'hitclap'])
+  if (hitSound & 2) sounds.push([additionSet, 'hitwhistle'])
+  if (hitSound & 4) sounds.push([additionSet, 'hitfinish'])
+  if (hitSound & 8) sounds.push([additionSet, 'hitclap'])
 
   if (sounds.length === 0) {
     sounds.push([normalSet, 'hitnormal'])
   }
 
   return sounds
+}
+
+/**
+ * 一个 note 实际要播放的命中音效。
+ * 与 osu! 默认行为一致：有 whistle/clap/finish 时不再额外叠 hitnormal。
+ */
+export function getObjectHitSounds(object) {
+  return collectHitSounds(
+      object.hitSound,
+      sampleSetName(object.normalSampleSet),
+      sampleSetName(object.additionSampleSet),
+  )
+}
+
+/**
+ * 滑条某个边缘（0 = 头部，1..slides-1 = 折返，slides = 尾部）的命中音效。
+ *
+ * edgeSounds / edgeSets 缺省时，所有边缘都沿用滑条自身的 hitSound 与采样组，
+ * 和 osu! 的 legacy 解析行为一致。
+ */
+export function getSliderEdgeHitSounds(object, edgeIndex = 0) {
+  const edgeSound = object.edgeSounds?.[edgeIndex]
+  const hitSound = Number.isFinite(edgeSound) ? edgeSound : object.hitSound
+  const edgeSet = object.edgeSets?.[edgeIndex]
+
+  const normalSet = edgeSet?.normalSet || object.normalSampleSet
+  // additionSet 为 0 时跟随该边缘的 normalSet（而不是沿用物件头部的 additionSet）
+  const additionSet = edgeSet
+      ? (edgeSet.additionSet || normalSet)
+      : object.additionSampleSet
+
+  return collectHitSounds(
+      hitSound,
+      sampleSetName(normalSet),
+      sampleSetName(additionSet),
+  )
+}
+
+/**
+ * 滑条折返点与滑条尾的绝对时间（毫秒）。
+ * 返回的 edgeIndex 可直接传给 getSliderEdgeHitSounds。
+ */
+export function getSliderEdgeTimes(object) {
+  if (!object.isSlider || !(object.duration > 0)) return []
+
+  const slides = Math.max(1, object.slides)
+  const edges = []
+
+  // 头部（edge 0）由物件本身的击打音效负责，这里只补折返和尾部
+  for (let edgeIndex = 1; edgeIndex <= slides; edgeIndex++) {
+    edges.push({
+      time: object.time + object.duration * edgeIndex,
+      edgeIndex,
+    })
+  }
+
+  return edges
 }
 
 /**

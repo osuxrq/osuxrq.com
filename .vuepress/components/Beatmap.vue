@@ -3,7 +3,7 @@
 import {computed, onMounted, ref} from 'vue'
 import LazyImage from "./LazyImage.vue";
 import {getStarColor} from "../constants/star.js";
-import {previewState, toggleBeatmapPreview} from "../constants/beatmapPreview.js";
+import {previewState, requestBeatmapPreviewFullMode, toggleBeatmapPreview} from "../constants/beatmapPreview.js";
 import {unlockHitsoundAudio} from "../constants/osuHitsounds.js";
 import {getModInfo, getPlaybackRate, parseMods} from "../constants/mod.js";
 import {aliasQuery} from "../constants/stringUtil.js"
@@ -271,12 +271,29 @@ const previewKey = computed(() => {
 const isPreviewOpen = computed(() => previewState.open && previewState.key === previewKey.value)
 const isCurrentPlaying = computed(() => isPreviewOpen.value && previewState.playing)
 
+// 快速双击保护：第一次点击照常打开预览；0.5s 内再次点击同一按钮时，
+// 不再执行“收起”，而是让面板立即放弃试听音频并切换到完整模式。
+const PREVIEW_DOUBLE_CLICK_MS = 500
+let lastPreviewClickAt = 0
+
 // 点击触发预览面板（面板由 root component 统一渲染）
 const handlePreviewPlay = (event) => {
   if (!hasValidSid.value || disabled.value) return
 
   // 必须在真实点击事件里解锁 AudioContext，否则部分浏览器会一直是 suspended
   unlockHitsoundAudio()
+
+  const now = performance.now()
+  const isDoubleClick = previewState.open
+      && previewState.key === previewKey.value
+      && now - lastPreviewClickAt <= PREVIEW_DOUBLE_CLICK_MS
+
+  lastPreviewClickAt = now
+
+  if (isDoubleClick) {
+    requestBeatmapPreviewFullMode()
+    return
+  }
 
   toggleBeatmapPreview({
     key: previewKey.value,

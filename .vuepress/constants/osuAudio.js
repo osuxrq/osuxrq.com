@@ -1,5 +1,5 @@
 /**
- * 完整谱面音频（.osz 里的 mp3）下载与解压。
+ * 完整谱面音频（.osz 里的 mp3 / ogg / wav）下载与解压。
  *
  * 镜像参考 osu-renderer / osu!preview 的 provider 思路：
  * 官方站点在浏览器里需要登录且没有 CORS，因此这里只保留
@@ -29,15 +29,95 @@ const EOCD_SIGNATURE = 0x06054b50
 const CENTRAL_SIGNATURE = 0x02014b50
 const LOCAL_SIGNATURE = 0x04034b50
 
-const AUDIO_MIME_TYPES = {
-  '.mp3': 'audio/mpeg',
-  '.ogg': 'audio/ogg',
-  '.wav': 'audio/wav',
+const AUDIO_FORMAT_MIME_TYPES = {
+  mp3: 'audio/mpeg',
+  ogg: 'audio/ogg',
+  wav: 'audio/wav',
+}
+
+/**
+ * 各音频格式的播放偏移（毫秒）。
+ *
+ * 语义：audioPosition = mapTime + offset。
+ * 正数会把画面 / 判定时间整体回拨，相当于让歌曲相对画面提前，
+ * 用于补偿「音乐比画面 / 音符晚」；负数则相反。
+ *
+ * 标定依据（按现有听感，等价于旧版固定加在击打音效上的 60ms）：
+ * - mp3：浏览器播放会带出约 60ms 的固有延迟，记 60；
+ * - ogg：没有这段延迟，记 0，否则音效会整体比歌晚。
+ *
+ * b.ppy.sh 的预览文件实际是 Ogg Vorbis（URL 后缀仍是 .mp3、响应头是
+ * audio/ogg），但内容转码自完整版，会继承完整版源音频的延迟；所以预览
+ * 模式按 .osu 里 AudioFilename 的格式取值，完整模式按解压后探测到的
+ * 真实格式取值。数值可继续按实际听感微调。
+ */
+export const AUDIO_FORMAT_OFFSET_MS = {
+  mp3: 60,
+  ogg: 0,
+  wav: 0,
+}
+
+/** 取某个格式的偏移；未知格式按 0 处理 */
+export const getAudioFormatOffsetMs = (format) => {
+  const value = Number(AUDIO_FORMAT_OFFSET_MS[format])
+  return Number.isFinite(value) ? value : 0
 }
 
 const extensionOf = (name) => {
   const index = name.lastIndexOf('.')
   return index === -1 ? '' : name.slice(index).toLowerCase()
+}
+
+const formatOfExtension = (extension) => {
+  if (extension === '.mp3') return 'mp3'
+  if (extension === '.ogg') return 'ogg'
+  if (extension === '.wav') return 'wav'
+  return ''
+}
+
+/** 从文件名后缀推断音频格式（用于 .osu 的 AudioFilename） */
+export const getAudioFormatFromFilename = (name) => (
+  formatOfExtension(extensionOf(name?.toString() ?? ''))
+)
+
+/**
+ * 通过文件头判断真实音频格式。谱面文件的后缀并不总是可信
+ * （例如 b.ppy.sh 的 .mp3 实际是 Ogg），所以解压后按 magic bytes 判断，
+ * 只有判断不出来时才退回后缀。
+ *
+ * @param {ArrayBuffer} buffer
+ * @returns {'mp3'|'ogg'|'wav'|''}
+ */
+export const detectAudioFormat = (buffer) => {
+  const bytes = new Uint8Array(buffer)
+
+  if (bytes.length >= 4) {
+    // OggS：Ogg Vorbis / Ogg Opus
+    if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+      return 'ogg'
+    }
+
+    // RIFF....WAVE
+    if (
+        bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+        && bytes.length >= 12
+        && bytes[8] === 0x57 && bytes[9] === 0x41 && bytes[10] === 0x56 && bytes[11] === 0x45
+    ) {
+      return 'wav'
+    }
+
+    // ID3v2 标签
+    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      return 'mp3'
+    }
+
+    // MPEG 音频帧同步字（11 位全 1）
+    if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) {
+      return 'mp3'
+    }
+  }
+
+  return ''
 }
 
 const fileNameOf = (path) => path.split('/').pop() || ''
@@ -204,7 +284,7 @@ const inflateRaw = async (bytes) => {
 
 /**
  * 从 .osz 的 ArrayBuffer 中取出谱面音频。
- * @returns {Promise<{blob: Blob, filename: string}>}
+ * @returns {Promise<{blob: Blob, filename: string, format: string}>}
  */
 export const extractAudioFromOsz = async (buffer, audioFilename) => {
   const view = new DataView(buffer)
@@ -227,14 +307,21 @@ export const extractAudioFromOsz = async (buffer, audioFilename) => {
     throw new Error(`不支持的压缩方式（${entry.method}）`)
   }
 
+  // 后缀可能和实际内容不一致，优先相信文件头
+  const format = detectAudioFormat(audioBuffer) || formatOfExtension(extension)
+
   return {
-    blob: new Blob([audioBuffer], {type: AUDIO_MIME_TYPES[extension] || 'audio/mpeg'}),
+    blob: new Blob([audioBuffer], {
+      type: AUDIO_FORMAT_MIME_TYPES[format] || 'audio/mpeg',
+    }),
     filename: entry.name,
+    format,
   }
 }
 
 /**
- * 按镜像顺序下载完整谱面的 .osz，并解压出 mp3/ogg。
+ * 按镜像顺序下载完整谱面的 .osz，并解压出谱面音频。
+ * 音频可能是 mp3 / ogg / wav，实际格式由 detectAudioFormat 判断。
  *
  * @param {object} options
  * @param {string} options.sid 谱面集 id

@@ -16,7 +16,11 @@ import {
   updateBeatmapPreview,
 } from '../constants/beatmapPreview.js'
 import { loadBeatmapPreviewData, loadBeatmapSetDifficulties } from '../constants/osuDirect.js'
-import { downloadFullBeatmapAudio } from '../constants/osuAudio.js'
+import {
+  downloadFullBeatmapAudio,
+  getAudioFormatFromFilename,
+  getAudioFormatOffsetMs,
+} from '../constants/osuAudio.js'
 import cursorInlineUrl from '../assets/cursor/cursor-2x.png?inline'
 import cursorMiddleInlineUrl from '../assets/cursor/cursormiddle-2x.png?inline'
 import cursorTrailInlineUrl from '../assets/cursor/cursortrail.png?inline'
@@ -55,13 +59,15 @@ const hasEnded = ref(false)
 const backgroundImage = ref(null)
 
 const audioSrc = ref('')
-// 完整谱面模式（不是全屏）：换用完整 mp3，并从 0:00 播完整张谱面
+// 完整谱面模式（不是全屏）：换用完整歌曲，并从当前试听对应的位置继续播放
 const fullMode = ref(false)
 const fullLoading = ref(false)
 const fullProgress = ref(0)
 const fullPhase = ref('')
 const fullMirror = ref('')
 const fullError = ref('')
+// 完整歌曲的真实音频格式（mp3 / ogg / wav），决定使用哪一档时序 offset
+const fullAudioFormat = ref('')
 
 const panelStyle = ref({})
 const isBelow = ref(false)
@@ -71,6 +77,13 @@ const sevenPlusOne = ref(false)
 const difficultyList = ref([])
 const difficultyIndex = ref(-1)
 const previewVolume = computed(() => clamp(0, 1, volumePercent.value / 100))
+
+// 谱面卡片的 rate 来自 mod（例如 DT 为 1.5）。这里允许临时关掉倍速回原速，
+// 只影响本次预览，不改动卡片/谱面本身的 mod 信息。
+const rateDisabled = ref(false)
+const effectiveRate = computed(() => (
+    rateDisabled.value ? 1 : (previewState.rate || 1)
+))
 
 const fullButtonTitle = computed(() => (
     fullMode.value ? '恢复预览谱面' : '播放完整谱面'
@@ -98,6 +111,7 @@ const previewMarkerPercent = computed(() => {
 })
 
 const fullPhaseText = computed(() => {
+  if (fullPhase.value === 'decode') return '正在解码完整音频…'
   if (fullPhase.value === 'extract') {
     return fullMirror.value ? `正在解压完整音频（${fullMirror.value}）…` : '正在解压完整音频…'
   }
@@ -572,32 +586,245 @@ const ensureAudioContext = () => {
 
 // 完整谱面的画面时间偏移。参考 osu-preview：完整音频的画面直接跟随
 // audio.currentTime，不做试听片段那套输出延迟补偿。
-// 单独留一个常量，和试听模式的偏移互不影响，方便以后单独校准。
-const FULL_MAP_TIMING_OFFSET_MS = 0
+// 音频格式带来的固定偏移单独处理，见 constants/osuAudio.js 的
+// AUDIO_FORMAT_OFFSET_MS：完整歌曲可能是 mp3 / ogg / wav，
+// 按探测到的真实格式取 offset（b.ppy.sh 的预览按 ogg 处理）。
+
+/** 完整音频格式偏移（毫秒）；正数让歌曲提前，用来补偿「音乐比画面晚」 */
+const fullFormatOffsetMs = () => getAudioFormatOffsetMs(fullAudioFormat.value)
+
+/**
+ * 预览音频格式偏移（毫秒）。
+ *
+ * b.ppy.sh 的预览文件本身是 Ogg（URL 后缀也是 .mp3），但内容是从完整版
+ * 转码来的，会继承完整版源音频的固有延迟。因此这里按 .osu 里
+ * AudioFilename 的格式取 offset，而不是按预览文件的容器格式（ogg）。
+ */
+const previewFormatOffsetMs = () => {
+  const sourceFormat = getAudioFormatFromFilename(mapData.value?.map?.general?.AudioFilename)
+  return getAudioFormatOffsetMs(sourceFormat || previewState.previewAudioFormat)
+}
+
+/* ------------------------------------------------------------------ */
+/* 完整歌曲播放（WebAudio）                                             */
+/* ------------------------------------------------------------------ */
+
+// 参考 osu-preview：完整歌曲解码成 AudioBuffer，用 BufferSource 在
+// 和打击音效同一个 AudioContext 里播放。歌曲和音效共享同一个时钟，
+// 不再需要处理 <audio> 元素的输出延迟 / outputTimestamp 偏差。
+let fullSource = null
+let fullGain = null
+let fullBuffer = null
+let fullBufferSid = ''
+let fullStartCtxTime = 0
+let fullPauseOffset = 0
+let fullSourcePlaying = false
+let fullSourceToken = 0
+let fullDecodeToken = 0
+
+const FULL_SOURCE_END_EPSILON = 0.05
+
+const stopFullSource = () => {
+  if (!fullSource) return
+  const source = fullSource
+  fullSource = null
+  fullSourcePlaying = false
+  try {
+    source.onended = null
+    source.stop()
+    source.disconnect()
+  } catch {
+    // 已经停止
+  }
+}
+
+const clearFullBuffer = () => {
+  stopFullSource()
+  fullDecodeToken++
+  fullBuffer = null
+  fullBufferSid = ''
+  fullPauseOffset = 0
+  fullStartCtxTime = 0
+  if (fullGain) {
+    try {
+      fullGain.disconnect()
+    } catch {
+      // 忽略
+    }
+    fullGain = null
+  }
+}
+
+/** 完整歌曲当前播放到的秒数（AudioContext 时钟） */
+const getFullBufferPosition = () => {
+  if (!fullBuffer || !audioContext) return 0
+  const duration = fullBuffer.duration || 0
+  if (!fullSourcePlaying) return clamp(0, duration, fullPauseOffset)
+  return clamp(
+      0,
+      duration,
+      fullPauseOffset + (audioContext.currentTime - fullStartCtxTime) * effectiveRate.value,
+  )
+}
+
+const handleFullSourceEnded = () => {
+  if (!fullBuffer) return
+  fullPauseOffset = fullBuffer.duration || 0
+  fullSource = null
+  fullSourcePlaying = false
+  hasEnded.value = true
+  isPlaying.value = false
+  setPreviewPlaying(false)
+  lastHitsoundTime = null
+  stopAllHitsounds()
+}
+
+/** 从指定秒数开始（或暂停在指定秒数）播放完整歌曲 */
+const startFullSource = (offsetSeconds, shouldPlay = true) => {
+  const context = ensureAudioContext()
+  if (!context || !fullBuffer) return false
+
+  stopFullSource()
+  const duration = fullBuffer.duration || 0
+  fullPauseOffset = clamp(0, duration, Number.isFinite(offsetSeconds) ? offsetSeconds : 0)
+  fullStartCtxTime = context.currentTime
+  hasEnded.value = false
+
+  if (!shouldPlay) {
+    isPlaying.value = false
+    setPreviewPlaying(false)
+    return true
+  }
+
+  if (!fullGain) {
+    fullGain = context.createGain()
+    fullGain.connect(context.destination)
+  }
+  fullGain.gain.value = previewVolume.value
+
+  const source = context.createBufferSource()
+  source.buffer = fullBuffer
+  source.playbackRate.value = effectiveRate.value
+  source.connect(fullGain)
+
+  const token = ++fullSourceToken
+  source.onended = () => {
+    if (token !== fullSourceToken) return
+    handleFullSourceEnded()
+  }
+
+  try {
+    source.start(0, fullPauseOffset)
+  } catch {
+    return false
+  }
+
+  fullSource = source
+  fullSourcePlaying = true
+  isPlaying.value = true
+  setPreviewPlaying(true)
+  context.resume?.()
+  lastHitsoundTime = getCurrentMapTime()
+  return true
+}
+
+const pauseFullSource = () => {
+  if (!fullBuffer) return
+  if (fullSourcePlaying) fullPauseOffset = getFullBufferPosition()
+  stopFullSource()
+  isPlaying.value = false
+  setPreviewPlaying(false)
+  lastHitsoundTime = null
+  stopAllHitsounds()
+}
+
+const ensureFullBuffer = async (blob, sid) => {
+  if (fullBuffer && fullBufferSid === sid) return fullBuffer
+
+  const context = ensureAudioContext()
+  if (!context) throw new Error('浏览器不支持完整音频解码')
+
+  clearFullBuffer()
+  const token = ++fullDecodeToken
+  const data = await blob.arrayBuffer()
+  const buffer = await context.decodeAudioData(data)
+  if (!buffer || !(buffer.duration > 0)) throw new Error('完整音频解码失败')
+
+  // 解码期间可能已经退出完整模式 / 换了谱面，丢弃过期的结果
+  if (token !== fullDecodeToken) return fullBuffer
+
+  fullBuffer = buffer
+  fullBufferSid = sid
+  fullPauseOffset = 0
+  return buffer
+}
+
+/** 解码并开始播放完整歌曲；返回 false 表示需要退回 <audio> 播放 */
+const startFullBufferAudio = async (blob, sid, startSeconds) => {
+  fullLoading.value = true
+  fullProgress.value = 1
+  fullPhase.value = 'decode'
+
+  try {
+    await ensureFullBuffer(blob, sid)
+    if (!fullMode.value || !fullBuffer) return true
+
+    audioDuration.value = fullBuffer.duration
+    fullLoading.value = false
+    fullPhase.value = ''
+    audioError.value = false
+    audioTime.value = clamp(0, audioDuration.value, startSeconds)
+    startFullSource(startSeconds, true)
+    return true
+  } catch {
+    fullLoading.value = false
+    fullPhase.value = ''
+    return false
+  }
+}
 
 /** 谱面时间 -> 完整音频时间（秒） */
 const mapTimeToFullAudioTime = (mapTime) => (
-    (mapTime + FULL_MAP_TIMING_OFFSET_MS) / 1000
+    (mapTime + fullFormatOffsetMs()) / 1000
 )
 
 /** 谱面时间 -> 10 秒试听片段内的时间（秒） */
 const mapTimeToPreviewAudioTime = (mapTime) => (
-    (mapTime - previewStart.value + songLatencyMs) / 1000
+    (mapTime - previewStart.value + songLatencyMs + previewFormatOffsetMs()) / 1000
 )
 
-/** 当前应显示/判定的谱面时间；试听和完整谱面使用两套独立偏移 */
-const getCurrentMapTime = () => {
-  const audio = audioRef.value
-  if (!audio) return fullMode.value ? 0 : previewStart.value
+/** audio 里当前装的是不是完整谱面音频（完整音频统一用 blob URL） */
+const isFullAudioSource = () => audioSrc.value.startsWith('blob:')
 
-  const elapsed = (audio.currentTime || 0) * 1000
-  if (fullMode.value) {
-    return elapsed - FULL_MAP_TIMING_OFFSET_MS
-  }
+/** 试听片段当前对应的谱面时间 */
+const getPreviewMapTime = () => {
+  const audio = audioRef.value
+  if (!audio) return previewStart.value
 
   // 试听片段（b.ppy.sh，Ogg Vorbis）沿用原来的输出延迟补偿；
   // 这段补偿只影响 10 秒试听，不会影响完整谱面。
-  return previewStart.value + elapsed - songLatencyMs
+  return previewStart.value + (audio.currentTime || 0) * 1000
+      - songLatencyMs - previewFormatOffsetMs()
+}
+
+/** 当前应显示/判定的谱面时间；试听和完整谱面使用两套独立偏移 */
+const getCurrentMapTime = () => {
+  // 完整歌曲走 WebAudio：时间直接来自 AudioContext 时钟
+  if (fullMode.value && fullBuffer) {
+    return getFullBufferPosition() * 1000 - fullFormatOffsetMs()
+  }
+
+  const audio = audioRef.value
+  if (!audio) return fullMode.value ? 0 : previewStart.value
+
+  // 不能只看 fullMode：完整音频还没下载完、下载失败后重试、以及切难度时
+  // 完整音频尚未建立，audio 里仍然是试听片段。此时必须按试听片段换算，
+  // 否则会把片段秒数当成谱面时间，导致接下来的续播点错误。
+  if (fullMode.value && isFullAudioSource()) {
+    return (audio.currentTime || 0) * 1000 - fullFormatOffsetMs()
+  }
+
+  return getPreviewMapTime()
 }
 
 const ensureHitsounds = () => {
@@ -635,8 +862,23 @@ const hitsoundVolume = (object, time = object.time) => {
   return 0.9 * (hitsoundVolumePercent.value / 100) * (volume / 100) * getPreviewFadeFactor(time)
 }
 
-const HITSOUND_OUTPUT_OFFSET = 0.06
+// 击打音效的额外偏移（秒）。
+//
+// 实测 Chrome：<audio>.currentTime 与 getOutputTimestamp().contextTime
+// 基本相等（都表示“当前正在发声”的位置），而 AudioContext.currentTime
+// 比它们超前一个 outputLatency。因此 outputTime + (object.time - mapTime)
+// 已经就是音效应该发声的时刻。
+//
+// 格式带来的较大差异（mp3 约 60ms、ogg 0ms）放在
+// AUDIO_FORMAT_OFFSET_MS 里；这里只留一个很小、所有模式共用的设备校准值。
+// 实测 Green Greens 在试听和完整模式下音效都略微早于歌曲，最终取 10ms。
+// 正数让音效更晚，负数更早；可按实际听感微调。
+const HITSOUND_OUTPUT_OFFSET = 0.01
 const HITSOUND_LOOKAHEAD_MS = 250
+
+// 完整歌曲走 WebAudio 时，画面是 rAF 采样后下一帧才显示，会比正在发声的
+// 歌曲晚一点点；绘制时把谱面时间提前 10ms 来抵消（音效不受影响）。
+const FULL_MAP_RENDER_LEAD_MS = 10
 
 const getOutputContextTime = () => {
   if (!audioContext) return 0
@@ -646,9 +888,12 @@ const getOutputContextTime = () => {
       return timestamp.contextTime
     }
   } catch {
-    // 某些浏览器没有 getOutputTimestamp，退回 currentTime
+    // 某些浏览器没有 getOutputTimestamp，退回渲染时钟
   }
-  return audioContext.currentTime
+  // 没有输出时间戳时，currentTime 是“已经送去渲染”的位置，
+  // 减去 outputLatency 才能对齐到当前正在发声的位置。
+  const latency = Number(audioContext.outputLatency)
+  return audioContext.currentTime - (Number.isFinite(latency) && latency > 0 ? latency : 0)
 }
 
 const playObjectHitSound = (object, when) => {
@@ -676,13 +921,19 @@ const sampleSetName = (number) => {
   return 'normal'
 }
 
-const playSliderTickSounds = (object, mapTime, playbackRate, outputTime) => {
+const playSliderTickSounds = (
+    object,
+    mapTime,
+    playbackRate,
+    outputTime,
+    outputOffset = HITSOUND_OUTPUT_OFFSET,
+) => {
   if (!audioContext || !hitsoundBuffers) return
 
   const setName = sampleSetName(object.normalSampleSet)
   for (const tickTime of getSliderTickTimes(object)) {
     const delay = (tickTime - mapTime) / 1000 / playbackRate
-    const when = outputTime + delay + HITSOUND_OUTPUT_OFFSET
+    const when = outputTime + delay + outputOffset
     playHitsound(
         audioContext,
         hitsoundBuffers,
@@ -718,8 +969,16 @@ const triggerHitsounds = (map, mapTime) => {
   const toTime = mapTime + HITSOUND_LOOKAHEAD_MS
   if (toTime <= fromTime) return
 
-  const playbackRate = audioRef.value?.playbackRate || 1
-  const outputTime = getOutputContextTime()
+  const playsInWebAudio = fullMode.value && fullBuffer
+  const playbackRate = playsInWebAudio
+      ? effectiveRate.value
+      : (audioRef.value?.playbackRate || 1)
+  // 完整歌曲和打击音效在同一个 AudioContext 里，直接用渲染时钟即可；
+  // 试听片段是独立的 <audio> 元素，继续用输出时间戳对齐。
+  const outputTime = playsInWebAudio ? audioContext.currentTime : getOutputContextTime()
+  // 完整歌曲和音效在同一个 AudioContext 里，排程已经是精确的；
+  // 试听片段是独立 <audio>，沿用调好的 10ms 校准值。
+  const hitsoundOutputOffset = playsInWebAudio ? 0 : HITSOUND_OUTPUT_OFFSET
   // 试听片段从 previewStart 开始，早于片段的物件不属于本次播放。
   // 不能只靠 mapTime 过滤：带 latency 补偿时 mapTime 会小于 previewStart，
   // 这些“片段之前”的物件会在歌曲真正开始前就触发音效。
@@ -730,14 +989,14 @@ const triggerHitsounds = (map, mapTime) => {
     if (object.time <= fromTime) continue
     if (object.time < previewFloor) continue
 
-    // 参考 osu-preview：用输出时间戳 + 相对时间 + 60ms 偏移提前排程，
-    // 避免“过了判定时间才 start”造成的一帧 + 输出延迟。
+    // 用输出时间戳 + 相对时间排程，再叠加一个很小的设备校准偏移
+    // （见 HITSOUND_OUTPUT_OFFSET 的说明）。
     const delay = (object.time - mapTime) / 1000 / playbackRate
-    const when = outputTime + delay + HITSOUND_OUTPUT_OFFSET
+    const when = outputTime + delay + hitsoundOutputOffset
 
     playObjectHitSound(object, when)
     if (object.isSlider) {
-      playSliderTickSounds(object, mapTime, playbackRate, outputTime)
+      playSliderTickSounds(object, mapTime, playbackRate, outputTime, hitsoundOutputOffset)
     }
   }
 
@@ -772,9 +1031,53 @@ const toggleHitsoundVolume = () => {
 /* 音频                                                                */
 /* ------------------------------------------------------------------ */
 
+/** 把倍速同步到 <audio>；切倍速后排程中的打击音效会失效，需要重新从当前时间排 */
+const applyPlaybackRate = () => {
+  if (fullMode.value && fullBuffer) {
+    // 完整歌曲换倍速：按当前播放位置重启 BufferSource
+    const position = getFullBufferPosition()
+    const wasPlaying = fullSourcePlaying
+    stopAllHitsounds()
+    startFullSource(position, wasPlaying)
+    if (!wasPlaying) fullPauseOffset = position
+    lastHitsoundTime = getCurrentMapTime()
+    return
+  }
+
+  const audio = audioRef.value
+  if (!audio) return
+  audio.playbackRate = effectiveRate.value
+  stopAllHitsounds()
+  lastHitsoundTime = getCurrentMapTime()
+}
+
+const toggleRate = () => {
+  rateDisabled.value = !rateDisabled.value
+  applyPlaybackRate()
+}
+
 const togglePlayback = async () => {
   const audio = audioRef.value
-  if (!audio || !mapData.value || fullLoading.value || fullError.value) return
+  if (!mapData.value || fullLoading.value || fullError.value) return
+
+  if (fullMode.value && fullBuffer) {
+    if (fullSourcePlaying) {
+      pauseFullSource()
+      return
+    }
+
+    const duration = fullBuffer.duration || 0
+    if (hasEnded.value || getFullBufferPosition() >= duration - FULL_SOURCE_END_EPSILON) {
+      fullPauseOffset = 0
+    }
+    ensureAudioContext()
+    refreshSongLatency()
+    ensureHitsounds()
+    startFullSource(fullPauseOffset, true)
+    return
+  }
+
+  if (!audio) return
 
   if (audio.paused) {
     hasEnded.value = false
@@ -797,11 +1100,26 @@ const togglePlayback = async () => {
 }
 
 const seekAudio = (event) => {
-  const audio = audioRef.value
-  if (!audio || !(audioDuration.value > 0) || fullLoading.value) return
+  if (!(audioDuration.value > 0) || fullLoading.value) return
 
   const rect = event.currentTarget.getBoundingClientRect()
   const ratio = clamp(0, 1, (event.clientX - rect.left) / rect.width)
+
+  if (fullMode.value && fullBuffer) {
+    const wasPlaying = fullSourcePlaying
+    const target = ratio * (fullBuffer.duration || 0)
+    hasEnded.value = false
+    startFullSource(target, wasPlaying)
+    audioTime.value = target
+    refreshSongLatency()
+    lastHitsoundTime = getCurrentMapTime()
+    stopAllHitsounds()
+    return
+  }
+
+  const audio = audioRef.value
+  if (!audio) return
+
   hasEnded.value = false
   audio.currentTime = ratio * audioDuration.value
   audioTime.value = audio.currentTime
@@ -811,15 +1129,17 @@ const seekAudio = (event) => {
 }
 
 const onAudioLoadedMetadata = () => {
+  if (fullMode.value && fullBuffer) return
   const audio = audioRef.value
   audioDuration.value = Number.isFinite(audio?.duration) ? audio.duration : 0
   if (audio) {
-    audio.playbackRate = previewState.rate || 1
+    audio.playbackRate = effectiveRate.value
     audio.volume = previewVolume.value
   }
 }
 
 const onAudioPlay = () => {
+  if (fullMode.value && fullBuffer) return
   hasEnded.value = false
   isPlaying.value = true
   setPreviewPlaying(true)
@@ -832,6 +1152,7 @@ const onAudioPlay = () => {
 }
 
 const onAudioPause = () => {
+  if (fullMode.value && fullBuffer) return
   // <audio> 在 load / 切 src 时可能异步派发一个“迟到的 pause”，
   // 此时元素实际上已经在播放，不能把它当成用户暂停。
   const audio = audioRef.value
@@ -844,6 +1165,7 @@ const onAudioPause = () => {
 }
 
 const onAudioEnded = () => {
+  if (fullMode.value && fullBuffer) return
   hasEnded.value = true
   isPlaying.value = false
   setPreviewPlaying(false)
@@ -852,6 +1174,7 @@ const onAudioEnded = () => {
 }
 
 const onAudioError = () => {
+  if (fullMode.value && fullBuffer) return
   audioError.value = true
   isPlaying.value = false
   setPreviewPlaying(false)
@@ -859,6 +1182,7 @@ const onAudioError = () => {
 }
 
 const onAudioTimeUpdate = () => {
+  if (fullMode.value && fullBuffer) return
   const audio = audioRef.value
   if (audio) audioTime.value = audio.currentTime || 0
 }
@@ -898,6 +1222,7 @@ const endPreview = () => {
   if (audioRef.value) {
     audioRef.value.pause()
   }
+  rateDisabled.value = false
   panelSideLocked = false
   positionedKey = ''
   resetPreview()
@@ -967,7 +1292,7 @@ const rememberFullAudio = (sid, entry) => {
     const [oldSid, oldEntry] = fullAudioCache.entries().next().value
     fullAudioCache.delete(oldSid)
     // 正在播放的 blob 不能提前 revoke
-    if (oldEntry?.url !== audioRef.value?.src) {
+    if (oldEntry?.url && oldEntry.url !== audioRef.value?.src) {
       URL.revokeObjectURL(oldEntry.url)
     }
   }
@@ -984,6 +1309,8 @@ const resetFullModeState = () => {
   fullPhase.value = ''
   fullMirror.value = ''
   fullError.value = ''
+  fullAudioFormat.value = ''
+  clearFullBuffer()
 }
 
 const isAudioAtEnd = (audio, ended = false) => {
@@ -1014,14 +1341,26 @@ const waitForAudioMetadata = (audio, timeout = 5000) => new Promise((resolve) =>
   if (audio.readyState >= 1) done()
 })
 
-/** 把 audio 定位到目标秒数；目标到达或超过结尾时从头开始 */
-const seekAudioTo = async (audio, time) => {
+/**
+ * 把 audio 定位到目标秒数。
+ *
+ * - 试听片段只有 10 秒，目标落在片段之外时从头开始；
+ * - 完整歌曲用 clampToDuration：目标超出时长时夹到结尾，而不是回到 0，
+ *   保证从试听切过去时始终续在对应的位置。
+ */
+const seekAudioTo = async (audio, time, {clampToDuration = false} = {}) => {
   if (!audio) return 0
 
   await waitForAudioMetadata(audio)
   const duration = Number.isFinite(audio.duration) ? audio.duration : 0
   let target = Number.isFinite(time) && time > 0 ? time : 0
-  if (!(duration > 0) || target >= duration) target = 0
+
+  if (duration > 0) {
+    target = clampToDuration ? clamp(0, duration, target) : (target >= duration ? 0 : target)
+  } else if (!clampToDuration) {
+    // 拿不到时长（试听片段）时没法判断目标是否越界，按原来的行为从头开始
+    target = 0
+  }
 
   try {
     audio.currentTime = target
@@ -1055,7 +1394,7 @@ const restorePreviewAudio = async (startTime = 0, shouldPlay = false) => {
 
   try {
     audio.load()
-    audio.playbackRate = previewState.rate || 1
+    audio.playbackRate = effectiveRate.value
     audio.volume = previewVolume.value
   } catch {
     // 音源尚未就绪
@@ -1094,13 +1433,13 @@ const playFullAudio = async (url, startTime = 0, shouldPlay = true) => {
   try {
     audio.pause()
     audio.load()
-    audio.playbackRate = previewState.rate || 1
+    audio.playbackRate = effectiveRate.value
     audio.volume = previewVolume.value
   } catch {
     // 音源尚未就绪
   }
 
-  audioTime.value = await seekAudioTo(audio, startTime)
+  audioTime.value = await seekAudioTo(audio, startTime, {clampToDuration: true})
   if (shouldPlay) {
     try {
       await audio.play()
@@ -1119,13 +1458,12 @@ const playFullAudio = async (url, startTime = 0, shouldPlay = true) => {
 const enterFullMode = async () => {
   if (!mapData.value) return
 
-  // 预览 -> 完整：按谱面绝对时间映射到完整音频；已经播放到结尾则从 0 开始
-  const enteringFromPreview = !fullMode.value
-  const previewEnded = hasEnded.value || isAudioAtEnd(audioRef.value)
-  const mapTime = getCurrentMapTime()
-  const startTime = enteringFromPreview && !previewEnded
-      ? mapTimeToFullAudioTime(mapTime)
-      : 0
+  // 预览 -> 完整：始终按谱面绝对时间映射到完整音频。
+  // 试听片段播完 / 暂停 / 重试时，audio.currentTime 仍停在片段的对应位置，
+  // 所以照样能换算出完整歌曲里的续播点；不能因为片段结束就回到 0:00。
+  // 完整音频的实际格式要等下载/解压完才知道，所以这里先记下谱面时间，
+  // 等确定格式、能取到对应 offset 之后再换算成音频时间。
+  const resumeMapTime = getCurrentMapTime()
 
   fullMode.value = true
   fullError.value = ''
@@ -1150,12 +1488,31 @@ const enterFullMode = async () => {
     return
   }
 
+  const startFullAudio = async (entry, format) => {
+    fullAudioFormat.value = format || entry.format || ''
+    const startTime = mapTimeToFullAudioTime(resumeMapTime)
+
+    // 优先走 WebAudio：解码成 AudioBuffer 后和打击音效共用同一个时钟
+    if (entry.blob) {
+      const started = await startFullBufferAudio(entry.blob, sid, startTime)
+      if (started) return
+    }
+
+    // 解码失败 / 旧缓存没有 blob 时退回 <audio> 播放
+    const url = entry.url || (entry.blob ? URL.createObjectURL(entry.blob) : '')
+    if (!url) {
+      fullError.value = '完整音频不可用'
+      return
+    }
+    await playFullAudio(url, startTime, true)
+  }
+
   const cached = fullAudioCache.get(sid)
   if (cached) {
     fullMirror.value = cached.provider ?? ''
     fullLoading.value = false
     fullProgress.value = 1
-    await playFullAudio(cached.url, startTime, true)
+    await startFullAudio(cached, cached.format)
     return
   }
 
@@ -1186,12 +1543,14 @@ const enterFullMode = async () => {
     if (requestId !== fullRequestId) return
 
     const url = URL.createObjectURL(result.blob)
-    rememberFullAudio(sid, {url, provider: result.provider})
-    fullLoading.value = false
-    fullProgress.value = 1
-    fullPhase.value = ''
+    rememberFullAudio(sid, {
+      url,
+      blob: result.blob,
+      provider: result.provider,
+      format: result.format,
+    })
     fullMirror.value = result.provider ?? ''
-    await playFullAudio(url, startTime, true)
+    await startFullAudio({url, blob: result.blob}, result.format)
   } catch (error) {
     if (error?.name === 'AbortError' || requestId !== fullRequestId) return
     fullLoading.value = false
@@ -1221,11 +1580,14 @@ const exitFullMode = async () => {
   // 完整 -> 预览：同样按谱面绝对时间换算，而不是直接用歌曲秒数；
   // 不在预览片段范围内或已经结束，则从头开始。
   const audio = audioRef.value
-  const fullEnded = hasEnded.value || isAudioAtEnd(audio)
+  const fullEnded = hasEnded.value || (fullBuffer
+      ? getFullBufferPosition() >= (fullBuffer.duration || 0) - FULL_SOURCE_END_EPSILON
+      : isAudioAtEnd(audio))
   const wasPlaying = isPlaying.value && !fullEnded
   const mapTime = getCurrentMapTime()
   const previewTime = fullEnded ? 0 : mapTimeToPreviewAudioTime(mapTime)
 
+  stopFullSource()
   fullMode.value = false
   await restorePreviewAudio(previewTime, wasPlaying)
 }
@@ -1247,6 +1609,23 @@ const retryFullMode = () => {
 const resumeFullPlaybackAfterSwitch = async (wasPlaying) => {
   if (!fullMode.value || fullLoading.value || fullError.value) return
 
+  if (fullBuffer) {
+    const position = getFullBufferPosition()
+    const rateChanged = Math.abs(
+        (fullSource?.playbackRate.value ?? effectiveRate.value) - effectiveRate.value,
+    ) > 1e-6
+
+    if (fullGain) fullGain.gain.value = previewVolume.value
+    if (rateChanged) {
+      startFullSource(position, wasPlaying)
+    } else if (wasPlaying && !fullSourcePlaying) {
+      startFullSource(position, true)
+    } else if (!wasPlaying && fullSourcePlaying) {
+      pauseFullSource()
+    }
+    return
+  }
+
   const audio = audioRef.value
   if (!audio) return
 
@@ -1256,7 +1635,7 @@ const resumeFullPlaybackAfterSwitch = async (wasPlaying) => {
     return
   }
 
-  audio.playbackRate = previewState.rate || 1
+  audio.playbackRate = effectiveRate.value
   audio.volume = previewVolume.value
 
   try {
@@ -1285,6 +1664,7 @@ const beginPreview = async () => {
   if (previewState.key !== positionedKey) {
     positionedKey = previewState.key
     panelSideLocked = false
+    rateDisabled.value = false
   }
 
   // 换到另一个谱面集时重新拉取难度列表；同集内切换难度则保留。
@@ -1318,7 +1698,7 @@ const beginPreview = async () => {
     try {
       audio.pause()
       audio.currentTime = 0
-      audio.playbackRate = previewState.rate || 1
+      audio.playbackRate = effectiveRate.value
       audio.volume = previewVolume.value
     } catch {
       // 忽略：音源尚未就绪
@@ -1357,7 +1737,7 @@ const beginPreview = async () => {
     if (keepFullMode) {
       await resumeFullPlaybackAfterSwitch(fullWasPlaying)
     } else if (audio && previewState.audioUrl) {
-      audio.playbackRate = previewState.rate || 1
+      audio.playbackRate = effectiveRate.value
       audio.volume = previewVolume.value
       try {
         audio.currentTime = 0
@@ -1388,8 +1768,7 @@ watch(
 
 // 播放结束后：文字「重新播放」+ 刷新箭头按钮，点击后从片段开头再播一次
 const replayPreview = async () => {
-  const audio = audioRef.value
-  if (!audio || !mapData.value) return
+  if (!mapData.value) return
 
   hasEnded.value = false
   stopAllHitsounds()
@@ -1401,7 +1780,16 @@ const replayPreview = async () => {
   catchLastFrameTime = null
   ensureAudioContext()
   refreshSongLatency()
-  audio.playbackRate = previewState.rate || 1
+
+  if (fullMode.value && fullBuffer) {
+    ensureHitsounds()
+    startFullSource(0, true)
+    return
+  }
+
+  const audio = audioRef.value
+  if (!audio) return
+  audio.playbackRate = effectiveRate.value
   audio.volume = previewVolume.value
 
   try {
@@ -1417,6 +1805,9 @@ const replayPreview = async () => {
 watch(volumePercent, (value) => {
   if (audioRef.value) {
     audioRef.value.volume = clamp(0, 1, value / 100)
+  }
+  if (fullGain) {
+    fullGain.gain.value = clamp(0, 1, value / 100)
   }
 })
 
@@ -1959,11 +2350,20 @@ const drawSliderPath = (object, mapTime, radius, preempt, fadeIn) => {
   ctx.lineWidth = radius * 1.6
   ctx.stroke()
 
-  // 尾巴：一次、三次、五次折返（slides 为偶数）时滑条的结束位置
-  // 就是起点，此时尾圆要画在起点，由后面的滑条头盖住；
-  // 其余情况下尾圆仍然在路径终点。
+  // 尾巴：最终停在路径终点（slides 为奇数）或起点（slides 为偶数）。
   const tail = object.slides % 2 === 0 ? points[0] : points[points.length - 1]
-  drawSliderTail(object, tail, radius, alpha)
+
+  // 最终位置本身也是折返点时，折返箭头会压在尾圆上面，尾圆不能提前透出来。
+  // 尾圆在滑条球「倒数第二次到达最终位置」时立刻显示：
+  // 此时该位置上的折返箭头正好开始淡出，滑条球也必然压在该点上，不会突兀。
+  // endTime - 2 * duration 就是倒数第二次到达最终位置的时刻：
+  // 最终在尾端时是倒数第二次到尾端，最终在起点时是倒数第二次回到起点。
+  let tailAlpha = alpha
+  if (object.slides >= 3 && object.duration > 0) {
+    const tailRevealAt = object.endTime - object.duration * 2
+    if (mapTime < tailRevealAt) tailAlpha = 0
+  }
+  drawSliderTail(object, tail, radius, tailAlpha)
 
   ctx.restore()
 }
@@ -2032,13 +2432,6 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
           : clamp(0, 1, 1 - (mapTime - lastPassTime) / 60)
   )
 
-  // 起点箭头需要圆圈垫着：真正的滑条头早已淡出，而滑条尾圆圈
-  // 只在偶数 slides（结束在起点）时才覆盖到这里。
-  // 和滑条尾复用同一个绘制函数，保持样式一致。
-  const drawRepeatCircle = (point, circleAlpha) => {
-    drawSliderTail(object, point, radius, circleAlpha)
-  }
-
   const drawArrow = (point, angle, arrowAlpha) => {
     if (arrowAlpha <= 0) return
 
@@ -2083,13 +2476,12 @@ const drawRepeatMarks = (object, path, radius, alpha, mapTime) => {
       alpha * fadeAfterLastPass(endArrowFadeAt),
   )
 
-  // 两次以上折返时，起点也有箭头，指向轨道前进方向。
-  // 起点箭头下面垫一个自己的圆圈，这样真正的滑条头淡出后箭头不会悬空。
+  // 起点箭头下面的圆圈删掉了：只有滑条最终停下的位置才需要 hitcircle（尾圆），
+  // 中间的折返端只画箭头，否则真正的滑条头淡出后会留下一个不该存在的圆圈。
   if (object.slides > 2) {
     const first = points[0]
     const second = points[1] ?? last
     const startArrowAlpha = alpha * fadeAfterLastPass(startArrowFadeAt)
-    drawRepeatCircle(first, startArrowAlpha)
     drawArrow(
         first,
         Math.atan2(second.y - first.y, second.x - first.x),
@@ -2803,7 +3195,12 @@ const renderLoop = () => {
   const audio = audioRef.value
   let mapTime = fullMode.value ? 0 : previewStart.value
 
-  if (audio && Number.isFinite(audio.currentTime)) {
+  if (fullMode.value && fullBuffer) {
+    // 完整歌曲：时间来自同一个 AudioContext 时钟
+    const seconds = getFullBufferPosition()
+    mapTime = seconds * 1000 - fullFormatOffsetMs()
+    if (seconds !== audioTime.value) audioTime.value = seconds
+  } else if (audio && Number.isFinite(audio.currentTime)) {
     // b.ppy.sh 的试听音频本身就是从谱面 previewTime 开始的 10 秒片段，
     // 所以音频从 0 播放，画面时间 = previewTime + audio.currentTime。
     // previewTime 缺失时 previewStart 已在 osuDirect.js 里取歌曲时长的 40%。
@@ -2814,7 +3211,7 @@ const renderLoop = () => {
   }
 
   triggerHitsounds(mapData.value.map, mapTime)
-  drawFrame(mapTime)
+  drawFrame(mapTime + (fullMode.value && fullBuffer ? FULL_MAP_RENDER_LEAD_MS : 0))
 }
 
 const onDocumentPointerDown = (event) => {
@@ -2858,12 +3255,13 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocumentPointerDown, true)
   document.removeEventListener('keydown', onKeyDown)
   stopRenderLoop()
+  clearFullBuffer()
   if (audioRef.value) audioRef.value.pause()
   fullRequestId++
   fullAbortController?.abort()
   fullAbortController = null
   for (const entry of fullAudioCache.values()) {
-    URL.revokeObjectURL(entry.url)
+    if (entry.url) URL.revokeObjectURL(entry.url)
   }
   fullAudioCache.clear()
 })
@@ -3039,24 +3437,33 @@ onBeforeUnmount(() => {
                 class="bp-preview-time"
                 :title="`预览点 ${formatTime(previewStart / 1000)}`"
                 :aria-label="`预览点 ${formatTime(previewStart / 1000)}`"
-            >
-              <span class="bp-preview-time-bar" aria-hidden="true"></span>
-              {{ formatTime(previewStart / 1000) }}
-            </span>
+            >[{{ formatTime(previewStart / 1000) }}]</span>
 
             <span class="bp-time">{{ formatTime(audioTime) }} / {{ formatTime(audioDuration) }}</span>
           </div>
 
           <footer class="bp-foot">
             <span class="bp-live" :class="{ 'is-on': isPlaying }"></span>
-            <span class="bp-foot-status">{{ footStatusText }}</span>
-            <span class="bp-foot-sep"></span>
-            <span v-if="fullMode" class="bp-foot-start">完整谱面</span>
-            <span v-else-if="mapData" class="bp-foot-start">
-              从 {{ formatTime(previewStart / 1000) }}{{ isFallbackStart ? '（40%）' : '' }}
-            </span>
-            <span v-else class="bp-foot-start">10 秒</span>
-            <span v-if="previewState.rate !== 1" class="bp-rate">×{{ previewState.rate }}</span>
+            <span v-if="fullMode" class="bp-foot-status bp-foot-status--full">完整播放</span>
+            <template v-else>
+              <span class="bp-foot-status">{{ footStatusText }}</span>
+              <span class="bp-foot-sep"></span>
+              <span v-if="mapData" class="bp-foot-start">
+                从 {{ formatTime(previewStart / 1000) }}{{ isFallbackStart ? '（40%）' : '' }}
+              </span>
+              <span v-else class="bp-foot-start">10 秒</span>
+            </template>
+            <button
+                v-if="previewState.rate !== 1"
+                class="bp-rate"
+                :class="{ 'is-off': rateDisabled }"
+                type="button"
+                :aria-pressed="!rateDisabled"
+                :title="rateDisabled
+                  ? `恢复 ×${previewState.rate} 倍速`
+                  : `临时关闭 ×${previewState.rate} 倍速（以原速播放）`"
+                @click.stop="toggleRate"
+            >×{{ rateDisabled ? 1 : previewState.rate }}</button>
 
             <div class="bp-difficulty-nav">
               <button
@@ -3518,30 +3925,19 @@ onBeforeUnmount(() => {
   height: 14px;
   margin-left: -1px;
   border-radius: 1px;
-  background: #8fd0ff;
-  box-shadow: 0 0 6px rgba(143, 208, 255, 0.75);
+  background: #ffcc22;
+  box-shadow: 0 0 6px rgba(255, 204, 34, 0.75);
   transform: translateY(-50%);
   pointer-events: none;
 }
 
 .bp-preview-time {
   flex: none;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 9px;
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
-  color: #8fd0ff;
+  color: #ffcc22;
   white-space: nowrap;
   cursor: default;
-}
-
-.bp-preview-time-bar {
-  width: 2px;
-  height: 10px;
-  border-radius: 1px;
-  background: currentColor;
-  box-shadow: 0 0 5px rgba(143, 208, 255, 0.6);
 }
 
 .bp-progress::after {
@@ -3831,6 +4227,10 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
+.bp-foot-status--full {
+  color: #c9cbd6;
+}
+
 .bp-foot-start {
   min-width: 0;
   flex: 0 1 auto;
@@ -3862,7 +4262,36 @@ onBeforeUnmount(() => {
 
 .bp-rate {
   flex: none;
+  padding: 0 4px;
+  border: 1px solid rgba(143, 208, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(143, 208, 255, 0.1);
   color: #8fd0ff;
+  font: inherit;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.bp-rate:hover {
+  border-color: rgba(143, 208, 255, 0.6);
+  background: rgba(143, 208, 255, 0.2);
+}
+
+.bp-rate.is-off {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: transparent;
+  color: #6d7080;
+}
+
+.bp-rate.is-off:hover {
+  border-color: rgba(255, 255, 255, 0.3);
+  color: #9a9dac;
+}
+
+.bp-rate:focus-visible {
+  outline: 2px solid rgba(143, 208, 255, 0.5);
+  outline-offset: 1px;
 }
 
 .bp-pop-enter-active,

@@ -21,6 +21,14 @@ const state = reactive({
   rate: 1,
   targetUrl: '',
   audioUrl: '',
+  /**
+   * 预览音频的容器格式。
+   *
+   * b.ppy.sh 的预览已经改版为 Ogg Vorbis：URL 后缀虽然还是 .mp3，
+   * 但响应头是 audio/ogg。这里记录容器格式；时序 offset 不按容器取，
+   * 而是按转码前的源音频格式（.osu 的 AudioFilename）取。
+   */
+  previewAudioFormat: 'ogg',
   anchor: null,
   playing: false,
 })
@@ -73,6 +81,9 @@ const buildAudioUrl = (sid) => {
   return value && value !== '0' ? `https://b.ppy.sh/preview/${value}.mp3` : ''
 }
 
+// b.ppy.sh 预览现在返回 Ogg Vorbis（后缀仍是 .mp3），内部按 ogg 处理
+const PREVIEW_AUDIO_FORMAT = 'ogg'
+
 export function setPreviewPlaying(playing) {
   state.playing = !!playing
 }
@@ -94,6 +105,7 @@ export function openBeatmapPreview(payload, element) {
   state.rate = Number(payload?.rate) > 0 ? Number(payload.rate) : 1
   state.targetUrl = payload?.targetUrl ?? (bid ? `https://osu.ppy.sh/b/${bid}` : `https://osu.ppy.sh/s/${sid}`)
   state.audioUrl = buildAudioUrl(sid)
+  state.previewAudioFormat = PREVIEW_AUDIO_FORMAT
   state.anchor = toRect(element)
   state.playing = false
   state.open = true
@@ -130,6 +142,7 @@ export function updateBeatmapPreview(payload) {
   state.rate = Number(payload?.rate) > 0 ? Number(payload.rate) : state.rate
   state.targetUrl = payload?.targetUrl ?? (bid ? `https://osu.ppy.sh/b/${bid}` : `https://osu.ppy.sh/s/${sid}`)
   state.audioUrl = buildAudioUrl(sid)
+  state.previewAudioFormat = PREVIEW_AUDIO_FORMAT
   state.playing = false
 }
 
